@@ -1,0 +1,15 @@
+hailstone-addon 1
+name lon
+kind plugin
+version 0.1.0
+min_client 0.7.5-beta
+author allhopeislost
+description Open your Legends of Norrath card packs and browse your cards in the game.
+caps commands,packets,net,read,ui
+required_tlos none
+suggested_tlos none
+notes https://github.com/allhopeislost/hailstone-lon/releases/tag/v0.1.0
+package linux-x64 420881 feb1105d6a8b74a5a03220357aa41b9240e520ed58a2c6a9d40fb0bd8b82a320 https://github.com/allhopeislost/hailstone-lon/releases/download/v0.1.0/lon-0.1.0-linux-x64.zip
+package windows-x64 324630 2fc38f0381f017bddd83381a79cd296a62f2b6795050c0bce56ba1e176b13de7 https://github.com/allhopeislost/hailstone-lon/releases/download/v0.1.0/lon-0.1.0-windows-x64.zip
+key 1a144550b24e7bd4b3f34588f0a3deb39e6168942bc552ee573cb381686e13f3
+signature b558dc93fcba7ba389de09362cbf1b002518dcb7a7fdf7dba8697c737654732fae1ae3eb21bab819a7af1268300ef3659f63d2819849c59fce7e6176bd5bf20c
