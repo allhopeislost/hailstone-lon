@@ -1,5 +1,5 @@
-// The lon plugin: Legends of Norrath card packs over the card game service a server announces (README.md). This file
-// is the glue to the client's SDK only: it feeds the announcement packet to lon_announce, drives the session
+// The lon plugin: Legends of Norrath card packs over the card game service a server announces (docs/development.md).
+// This file is the glue to the client's SDK only: it feeds the announcement packet to lon_announce, drives the session
 // (lon_session) from the pulse over the client's sockets (lon_transport_host), loads the card names (lon_carddata) on
 // first use, writes what lon_text formats into the chat window, and feeds the card window (ui/modern/lon.lua) what
 // lon_view builds, with pictures lon_artcache writes into the window's folder. It makes no OS calls of its own (files
@@ -388,8 +388,8 @@ private:
         config.gateway_port = a->port;
         config.method = lon::session::LoginMethod::session_id;
         config.secret = a->session_id; // the session wipes its copy once sent
-        // The SDK gives no EQ account name, so the user name stays empty (README.md "Not there yet"); the original
-        // sends one in the gateway request. The card game inside EverQuest calls itself "EQ".
+        // The SDK gives no EQ account name, so the user name stays empty (docs/development.md "Not there yet"); the
+        // original sends one in the gateway request. The card game inside EverQuest calls itself "EQ".
         config.login_client = std::string(lon::session::kLoginClientEverQuest);
         if (!settings_.client_dir.empty()) {
             const fs::path dir = archetypes_dir();

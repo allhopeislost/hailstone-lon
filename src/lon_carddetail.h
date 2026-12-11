@@ -6,7 +6,7 @@
 // Every rule below was checked against the game's library (LegendsOfNorrath.dll, addresses in the comments) and
 // against the player's real files: the rules text of all 5798 cards that have one (5079 their own, 719 loot cards
 // their parent's), and the flavor text of all 4087, decode to paragraphs without a tag or marker left over
-// (README.md "The card detail" lists the few texts the game itself shows with odd characters).
+// (docs/development.md "The card detail" lists the few texts the game itself shows with odd characters).
 //
 // --- Where the text comes from ---
 // The rules text is a string property of the card itself (630); there are no message IDs or placeholders in it

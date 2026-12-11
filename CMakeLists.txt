@@ -7,11 +7,13 @@
 # plugin's tests (ctest --test-dir build). -DHAILSTONE_LON_BUILD_TESTS=OFF leaves the tests out.
 #
 # Inside the client's tree (cloned as plugins/lon), once the client's CMakeLists.txt adds the folder as it adds
-# plugins/nms (it does not today; README.md "Building"), the client gets
+# plugins/nms (it does not today; docs/development.md "Building"), the client gets
 #   lon                    the plugin, in build/hailstone/plugins/lon/
 #   HAILSTONE_LON_LOGIC    the plugin's pure logic, to build into hailstone_tests
 #   HAILSTONE_LON_TESTS    the plugin's tests, to add to hailstone_tests
-#   HAILSTONE_LON_DIR      this folder (include path for the tests)
+#   HAILSTONE_LON_DIR      this folder's src/ (the include path for the tests)
+#
+# Layout: src/ the plugin's sources and headers, tests/ its tests, ui/modern/ the card window, docs/ for developers.
 
 cmake_minimum_required(VERSION 3.24)
 
@@ -39,7 +41,8 @@ else()
   set(HAILSTONE_LON_BUILD_TESTS OFF) # the client's hailstone_tests takes HAILSTONE_LON_TESTS instead
 endif()
 
-set(HAILSTONE_LON_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+set(HAILSTONE_LON_ROOT ${CMAKE_CURRENT_SOURCE_DIR}) # this folder: src/, tests/, ui/
+set(HAILSTONE_LON_DIR ${HAILSTONE_LON_ROOT}/src)   # the sources and headers; the tests include them from here
 set(HAILSTONE_LON_LOGIC)
 foreach(f lon_wire lon_collection lon_messages lon_inflate lon_rcc lon_carddata lon_carddetail lon_session
           lon_announce lon_redeem lon_text lon_view lon_artcache)
@@ -49,7 +52,7 @@ set(HAILSTONE_LON_TESTS)
 foreach(f lon_wire_test lon_collection_test lon_messages_test lon_rcc_test lon_carddata_test lon_carddetail_test
           lon_session_test lon_fake_server lon_announce_test lon_text_test lon_view_test lon_artcache_test
           lon_collection_view_test lon_detail_view_test lon_redeem_test)
-  list(APPEND HAILSTONE_LON_TESTS ${HAILSTONE_LON_DIR}/tests/${f}.cpp)
+  list(APPEND HAILSTONE_LON_TESTS ${HAILSTONE_LON_ROOT}/tests/${f}.cpp)
 endforeach()
 
 # zlib: the card data records and some bundle files are deflated (lon_inflate). Inside the client's tree ZLIB::ZLIB
@@ -97,14 +100,14 @@ if(HAILSTONE_LON_STANDALONE)
 else()
   set(HAILSTONE_LON_OUT_DIR ${HAILSTONE_TREE_DIR}/plugins/lon)
 endif()
-file(GLOB_RECURSE HAILSTONE_LON_UI_FILES CONFIGURE_DEPENDS RELATIVE ${HAILSTONE_LON_DIR} ${HAILSTONE_LON_DIR}/ui/*.lua)
+file(GLOB_RECURSE HAILSTONE_LON_UI_FILES CONFIGURE_DEPENDS RELATIVE ${HAILSTONE_LON_ROOT} ${HAILSTONE_LON_ROOT}/ui/*.lua)
 set(HAILSTONE_LON_UI_OUTPUTS)
 foreach(f ${HAILSTONE_LON_UI_FILES})
   get_filename_component(lon_ui_subdir ${f} DIRECTORY)
   add_custom_command(OUTPUT ${HAILSTONE_LON_OUT_DIR}/${f}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${HAILSTONE_LON_OUT_DIR}/${lon_ui_subdir}
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${HAILSTONE_LON_DIR}/${f} ${HAILSTONE_LON_OUT_DIR}/${f}
-    DEPENDS ${HAILSTONE_LON_DIR}/${f}
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${HAILSTONE_LON_ROOT}/${f} ${HAILSTONE_LON_OUT_DIR}/${f}
+    DEPENDS ${HAILSTONE_LON_ROOT}/${f}
     VERBATIM)
   list(APPEND HAILSTONE_LON_UI_OUTPUTS ${HAILSTONE_LON_OUT_DIR}/${f})
 endforeach()
@@ -113,7 +116,7 @@ add_dependencies(lon lon_ui)
 
 # cmake --install build --prefix <dir> --component lon
 install(TARGETS lon LIBRARY DESTINATION plugins/lon COMPONENT lon EXCLUDE_FROM_ALL) # a MODULE is a LIBRARY
-install(DIRECTORY ${HAILSTONE_LON_DIR}/ui DESTINATION plugins/lon COMPONENT lon EXCLUDE_FROM_ALL
+install(DIRECTORY ${HAILSTONE_LON_ROOT}/ui DESTINATION plugins/lon COMPONENT lon EXCLUDE_FROM_ALL
         FILES_MATCHING PATTERN "*.lua")
 
 if(HAILSTONE_LON_BUILD_TESTS)
@@ -127,9 +130,10 @@ if(HAILSTONE_LON_BUILD_TESTS)
   set(DOCTEST_NO_INSTALL ON CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(doctest)
 
-  add_executable(lon_tests ${HAILSTONE_LON_DIR}/tests/lon_tests_main.cpp ${HAILSTONE_LON_TESTS}
+  add_executable(lon_tests ${HAILSTONE_LON_ROOT}/tests/lon_tests_main.cpp ${HAILSTONE_LON_TESTS}
                            ${HAILSTONE_LON_LOGIC})
-  # lon_wire.h reads and writes bytes with the SDK's hailstone_byte_io.h.
+  # lon_wire.h reads and writes bytes with the SDK's hailstone_byte_io.h; the tests include the plugin's headers from
+  # src/ and their own (tests/lon_fake_server.h) from beside them.
   target_include_directories(lon_tests PRIVATE ${HAILSTONE_SDK_DIR} ${HAILSTONE_LON_DIR})
   target_compile_features(lon_tests PRIVATE cxx_std_20)
   target_compile_options(lon_tests PRIVATE ${HAILSTONE_WARNINGS})

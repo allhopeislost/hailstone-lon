@@ -298,8 +298,8 @@ struct SyncBulkFulfillment {
 // with the routing prefix (kRoutingECommService, 0, 0), and the server's answer comes back as this class; its receive
 // slot (15, 0x100b56c0) passes `response` and `error_code` on (client event 0xa3) to the confirm dialog, which closes
 // on response == 1 and otherwise shows error_code as a message (0x1049a9c0).
-// This layout is checked against the game's library only, NOT yet against a live server (README.md "Redeeming a
-// loot card").
+// This layout is checked against the game's library only, NOT yet against a live server (docs/development.md
+// "Redeeming a loot card").
 //
 // After the two headers: the account ID (ECommCommand's field, filled from the logged-in account, 0x100b46b0), then
 // the fields below. `properties` is a nullable object: a compact 0 and a property set (class 23: header, count,
