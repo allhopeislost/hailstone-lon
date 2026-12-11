@@ -166,9 +166,11 @@ std::optional<SortOrder> sort_order_from(std::string_view text);
 inline constexpr std::size_t kMaxSearchBytes = 64;
 inline constexpr std::size_t kMaxWindowCells = 60; // cells one call gives, whatever was asked
 
-// The Collection grid (ui/modern/lon.lua keeps the same numbers): five cards a row; it asks for the rows on screen
-// and one either side. Its height is held to kMaxVisibleGridRows whole rows so that what it asks always fits one
-// answer: those rows, one more cut in two by the scroll, and the two margins.
+// The Collection grid (ui/modern/lon.lua takes these from the view: View::grid): five cards a row; it asks for the
+// rows on screen and one either side. It fills the height there is, up to kMaxVisibleGridRows whole rows (less than
+// that many row steps, a step being a card and the gap under it). A window less than n steps high shows at most n + 1
+// rows at any scroll (one or two cut at its edges), so what it asks always fits one answer: n + 1 rows and the two
+// margins.
 inline constexpr std::size_t kGridColumns = 5;
 inline constexpr std::size_t kGridMarginRows = 1;
 inline constexpr std::size_t kMaxVisibleGridRows = kMaxWindowCells / kGridColumns - 1 - 2 * kGridMarginRows; // 9
@@ -343,8 +345,18 @@ struct Inputs {
     std::span<const std::int32_t> sets; // owned_sets
 };
 
+// The grid's numbers the window works with, sent so that its copies cannot drift from these.
+struct GridNumbers {
+    std::size_t columns = kGridColumns;
+    std::size_t margin_rows = kGridMarginRows;
+    std::size_t max_window_cells = kMaxWindowCells;
+    std::size_t max_visible_rows = kMaxVisibleGridRows;
+    bool operator==(const GridNumbers&) const = default;
+};
+
 struct View {
     Tab tab = Tab::packs;
+    GridNumbers grid;
     std::uint64_t tab_serial = 0;
     std::uint64_t open_serial = 0;
     Status status;

@@ -26,7 +26,10 @@ local TITLE = "Legends of Norrath"
 local POLL = 0.25               -- seconds between asks while the window is up
 local NEW_IMAGES_PER_DRAW = 3   -- pictures loaded for the first time in one draw (each is a file read and a decode)
 local MAX_LOADED_KEYS = 512     -- the table of pictures already loaded starts afresh past this
-local COLUMNS = 5
+-- The grid's numbers are the plugin's (view.grid, lon_view.h GridNumbers), taken when a view arrives; these are the
+-- fallbacks until then or when a field is missing or unusable.
+local FALLBACK_COLUMNS, FALLBACK_MARGIN_ROWS, FALLBACK_WINDOW_CELLS, FALLBACK_VISIBLE_ROWS = 5, 1, 60, 9
+local columns = FALLBACK_COLUMNS
 local GAP = 7                   -- design pixels between cards
 local FRAME = 3                 -- the rarity border's width
 local NAME_H, RARITY_H = 15, 13 -- the two text lines under the picture
@@ -70,13 +73,13 @@ local showNotice = false
 local fitWidth, fitRev = nil, nil -- the card width the names were cut for
 
 -- The Collection tab. Lua never holds the whole list: it asks cells(offset, count, pictures, anchor) for the rows on
--- screen and one row either side (at most the plugin's 60 a call), again only when the range moves past what it
+-- screen and one row either side (at most maxWindowCells a call), again only when the range moves past what it
 -- has, the list was built again, or a picture it has is still being written.
-local MARGIN_ROWS = 1          -- lon_view.h kGridMarginRows
--- At most this many cells come in one cells() answer (lon_view.h kMaxWindowCells), so the grid shows at most
--- MAX_VISIBLE_ROWS whole rows (kMaxVisibleGridRows): those, one cut by the scroll and the two margins fit one answer.
-local MAX_WINDOW_CELLS = 60
-local MAX_VISIBLE_ROWS = MAX_WINDOW_CELLS // COLUMNS - 1 - 2 * MARGIN_ROWS -- 9
+local marginRows = FALLBACK_MARGIN_ROWS -- a row either side of the ones on screen
+-- At most maxWindowCells cells come in one cells() answer, so the Collection grid is at most maxVisibleRows whole rows
+-- high: any scroll then shows at most one row more, and those with the two margins fit one answer (lon_view.h).
+local maxWindowCells = FALLBACK_WINDOW_CELLS
+local maxVisibleRows = FALLBACK_VISIBLE_ROWS
 local SCROLL_IDLE_RETRY = 0.1 -- seconds: pictures load once the grid stops scrolling
 local collectionLabel = "Collection###collection"
 local setItems = { { 0, "All sets" } }
@@ -106,6 +109,23 @@ local RARITY_ITEMS = { { "all", "All rarities" }, { "common", "Common" }, { "unc
 local SORT_ITEMS = { { "set", "By set and number" }, { "name", "By name" }, { "rarity", "By rarity" },
   { "count", "By count" } }
 
+-- A whole number of at least `low` from the plugin, else the fallback.
+local function count(x, low, fallback)
+  if math.type(x) == "integer" and x >= low then return x end
+  return fallback
+end
+
+-- The plugin's grid numbers. The visible rows are also worked out from the other three and the smaller kept, so a
+-- mismatch can only make the grid shorter, never the ask larger than one answer.
+local function takeGrid(g)
+  g = type(g) == "table" and g or {}
+  columns = count(g.columns, 1, FALLBACK_COLUMNS)
+  marginRows = count(g.margin_rows, 0, FALLBACK_MARGIN_ROWS)
+  maxWindowCells = count(g.max_window_cells, columns, FALLBACK_WINDOW_CELLS)
+  local derived = maxWindowCells // columns - 1 - 2 * marginRows
+  maxVisibleRows = math.max(1, math.min(count(g.max_visible_rows, 1, FALLBACK_VISIBLE_ROWS), derived))
+end
+
 local function ask(open)
   plugin = plugin or hs.Plugin(PLUGIN)
   if not plugin then return end
@@ -125,6 +145,7 @@ local function ask(open)
     selectTab = v.tab
     activeTab = v.tab
   end
+  takeGrid(v.grid)
   packsLabel = "Packs (" .. #v.packs .. ")###packs"
   for _, row in ipairs(v.packs) do
     row.countLabel = "x" .. row.count
@@ -231,7 +252,7 @@ end
 
 -- A card's width and height when the cards share `inner` pixels of width.
 local function cardSize(inner, s)
-  local cw = math.floor((inner - (COLUMNS - 1) * GAP * s) / COLUMNS)
+  local cw = math.floor((inner - (columns - 1) * GAP * s) / columns)
   return cw, cw + (NAME_H + RARITY_H + 4) * s
 end
 
@@ -245,7 +266,8 @@ end
 
 -- The card size and the grid's height for `rows` rows in w x availH. The cards sit HOVER_RING inside the grid, so
 -- a hovered card's outline is not cut by the grid's clip; they are narrower beside a scroll bar when not every row
--- fits. A scrolling grid fills the height there is, but never more than maxRows whole rows (nil: no bound).
+-- fits. A scrolling grid fills the height there is, its last row shown in part, but is never taller than maxRows
+-- whole rows (nil: no bound); past that the space under it stays empty.
 local function gridLayout(w, availH, rows, s, maxRows)
   local gap = GAP * s
   local pad = 2 * HOVER_RING * s
@@ -259,13 +281,16 @@ local function gridLayout(w, availH, rows, s, maxRows)
   end
   local shownRows = math.min(rows, fit)
   local gridH = shownRows * ch + math.max(shownRows - 1, 0) * gap
-  if scrolls and not maxRows then gridH = math.max(gridH, room) end
+  if scrolls then
+    local capH = maxRows and (maxRows * ch + (maxRows - 1) * gap)
+    gridH = math.max(gridH, capH and math.min(room, capH) or room)
+  end
   return cw, ch, gridH + pad
 end
 
 local function drawGrid(v, w, availH, s)
   local n = #v.cards
-  local rows = (n + COLUMNS - 1) // COLUMNS
+  local rows = (n + columns - 1) // columns
   local gap = GAP * s
   -- (no row bound: the view holds all of its at most 60 cards, so a tall grid asks the plugin for nothing more)
   local cw, ch, gridH = gridLayout(w, availH, rows, s)
@@ -284,8 +309,8 @@ local function drawGrid(v, w, availH, s)
   local last = math.min(rows - 1, math.floor((top + gridH) / (ch + gap)))
   local budget = NEW_IMAGES_PER_DRAW
   for row = first, last do
-    for col = 0, COLUMNS - 1 do
-      local i = row * COLUMNS + col + 1
+    for col = 0, columns - 1 do
+      local i = row * columns + col + 1
       local c = v.cards[i]
       if c then
         budget = drawCard(c, cx + inset + col * (cw + gap), cy + inset + row * (ch + gap), cw, ch, s, budget)
@@ -294,7 +319,7 @@ local function drawGrid(v, w, availH, s)
   end
   -- the whole grid's height, for the scroll range
   ui.SetCursorScreenPos(cx, cy)
-  ui.Dummy(COLUMNS * cw + (COLUMNS - 1) * gap + 2 * inset, rows * ch + math.max(rows - 1, 0) * gap + 2 * inset)
+  ui.Dummy(columns * cw + (columns - 1) * gap + 2 * inset, rows * ch + math.max(rows - 1, 0) * gap + 2 * inset)
   ui.EndChild()
   if budget <= 0 then ui.RedrawIn(0) end -- the rest load on the next draws
 end
@@ -414,10 +439,10 @@ end
 local function drawCollectionGrid(v, w, s)
   local total = v.collection_shown or 0
   if col and col.rev == v.collection_revision then total = col.total end
-  local rows = (total + COLUMNS - 1) // COLUMNS
+  local rows = (total + columns - 1) // columns
   local gap = GAP * s
   local _, availH = ui.GetContentRegionAvail()
-  local cw, ch, gridH = gridLayout(w, availH, rows, s, MAX_VISIBLE_ROWS)
+  local cw, ch, gridH = gridLayout(w, availH, rows, s, maxVisibleRows)
   local step = ch + gap
   local pad = HOVER_RING * s
   if not ui.BeginChild("##loncollection", w, gridH, false) then
@@ -433,10 +458,10 @@ local function drawCollectionGrid(v, w, s)
   local top = ui.GetScrollY()
   local first = math.max(0, math.floor(top / step))
   local last = math.min(rows - 1, math.floor((top + gridH) / step))
-  -- the cells on screen and a row either side; never more than one answer holds (MAX_VISIBLE_ROWS already keeps
+  -- the cells on screen and a row either side; never more than one answer holds (maxVisibleRows already keeps
   -- it so; this is the second guard)
-  local from = math.max(0, first - MARGIN_ROWS) * COLUMNS
-  local to = math.min(total, (last + 1 + MARGIN_ROWS) * COLUMNS, from + MAX_WINDOW_CELLS) - 1
+  local from = math.max(0, first - marginRows) * columns
+  local to = math.min(total, (last + 1 + marginRows) * columns, from + maxWindowCells) - 1
   -- asked again only when the range moves past what was asked (not past what came: a short answer is accepted)
   if col == nil or col.rev ~= v.collection_revision or colRefetch or from < colAskFrom or to > colAskTo
       or (colPending and now >= colNextAsk) then
@@ -446,7 +471,7 @@ local function drawCollectionGrid(v, w, s)
     colNextAsk = now + POLL
     -- built again (a delivery, a removal): stay at the card that was at the top
     if rebuilt and anchor and at >= 0 and now >= noAnchorUntil then
-      local want = (at // COLUMNS) * step
+      local want = (at // columns) * step
       if math.abs(want - top) >= 1 then
         ui.SetScrollY(want)
         colRefetch = true -- the cells for that place, on the next draw
@@ -466,8 +491,8 @@ local function drawCollectionGrid(v, w, s)
   local firstCell = nil
   local inset = C.inset
   for row = first, last do
-    for k = 0, COLUMNS - 1 do
-      local i = row * COLUMNS + k
+    for k = 0, columns - 1 do
+      local i = row * columns + k
       if i < total then
         local x0, y0 = cx + pad + k * (cw + gap), cy + pad + row * step
         local c = colByIndex[i]
@@ -482,7 +507,7 @@ local function drawCollectionGrid(v, w, s)
   end
   if firstCell and now >= noAnchorUntil then anchor = firstCell.id end
   ui.SetCursorScreenPos(cx, cy)
-  ui.Dummy(COLUMNS * cw + (COLUMNS - 1) * gap + 2 * pad, rows * ch + math.max(rows - 1, 0) * gap + 2 * pad)
+  ui.Dummy(columns * cw + (columns - 1) * gap + 2 * pad, rows * ch + math.max(rows - 1, 0) * gap + 2 * pad)
   ui.EndChild()
   if budget <= 0 then ui.RedrawIn(scrolling and SCROLL_IDLE_RETRY or 0) end
 end

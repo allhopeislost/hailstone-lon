@@ -2,6 +2,7 @@
 // totals, the place of a card after a rebuild, and a large collection.
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -489,6 +490,39 @@ TEST_CASE("collection: the grid's tallest ask fits one answer") {
     for (std::size_t i = 0; i < got.size(); ++i) CHECK(got[i].index == 500 + i);
     // One more than an answer holds is cut, never more: the Lua then keeps what came (no ask on every draw).
     CHECK(cells(entries, order, 500, kMaxWindowCells + 1, nullptr).size() == kMaxWindowCells);
+}
+
+TEST_CASE("collection: a grid filling any height up to the cap asks for one answer at most") {
+    // The rows the window draws and asks for, as ui/modern/lon.lua works them out: first = floor(top / step),
+    // last = floor((top + height) / step), plus a margin row either side. The grid's height is anything up to
+    // kMaxVisibleGridRows cards with the gaps between them, plus the hover inset at both ends (less than a gap).
+    for (int card = 60; card <= 400; card += 37) {
+        for (int gap = 5; gap <= 14; gap += 3) {
+            const int step = card + gap;
+            const int inset = (gap - 1) / 2; // 2 * inset < gap, as HOVER_RING (2) against GAP (7)
+            const int cap = static_cast<int>(kMaxVisibleGridRows) * step - gap + 2 * inset;
+            for (int h = card; h <= cap + 22; h += 23) {
+                const int height = std::min(h, cap); // (the cap itself too)
+                for (int top = 0; top <= 3 * step; top += 11) {
+                    const int first = top / step;
+                    const int last = (top + height) / step;
+                    const int asked_rows = last - first + 1 + 2 * static_cast<int>(kGridMarginRows);
+                    const std::size_t asked = static_cast<std::size_t>(asked_rows) * kGridColumns;
+                    INFO("card " << card << " gap " << gap << " height " << height << " top " << top);
+                    REQUIRE(asked <= kMaxWindowCells);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("collection: the view carries the grid's numbers") {
+    const View v = build(Inputs{}, nullptr, nullptr);
+    CHECK(v.grid.columns == kGridColumns);
+    CHECK(v.grid.margin_rows == kGridMarginRows);
+    CHECK(v.grid.max_window_cells == kMaxWindowCells);
+    CHECK(v.grid.max_visible_rows == kMaxVisibleGridRows);
+    CHECK(v.grid == GridNumbers{5, 1, 60, 9});
 }
 
 TEST_CASE("collection: chat lines") {

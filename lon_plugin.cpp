@@ -979,6 +979,13 @@ private:
         o.field("collection_ready", v.collection_ready);
         o.field("names_missing", v.names_missing);
         o.field("collection_revision", static_cast<std::int64_t>(v.collection_revision));
+        o.key("grid");
+        o.table();
+        o.field("columns", v.grid.columns);
+        o.field("margin_rows", v.grid.margin_rows);
+        o.field("max_window_cells", v.grid.max_window_cells);
+        o.field("max_visible_rows", v.grid.max_visible_rows);
+        o.end();
         o.field("owned_kinds", v.owned_kinds);
         o.field("collection_header", v.collection_header);
         o.field("collection_kinds", v.collection_totals.kinds);
