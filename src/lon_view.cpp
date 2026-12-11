@@ -233,8 +233,8 @@ Status status(const StatusFacts& f) {
         s.can_connect = can_connect;
         s.can_close = can_close;
     };
-    const std::string needs_dir = "Set your Legends of Norrath folder for card names and packs: /lon set client_dir "
-                                  "<path>";
+    const std::string needs_dir = "Your Legends of Norrath folder was not found. Set it for card names and packs: "
+                                  "/lon set client_dir <path>";
     switch (f.session.phase) {
     case session::Phase::connecting:
     case session::Phase::logging_in: set(StatusKind::connecting, "Connecting to the card service...", false, true); return s;
@@ -306,6 +306,7 @@ View build(const Inputs& in, const cards::CardDb* db, const PictureFor& pictures
     v.pack_total = text::total_count(in.products);
     v.collection_ready = in.status.session.phase == session::Phase::ready;
     v.names_missing = !in.status.cards_loaded;
+    v.folder_missing = !in.status.client_dir_set;
     v.collection_revision = in.collection_revision;
     v.owned_kinds = in.owned_kinds;
     v.collection_totals = in.collection_totals;

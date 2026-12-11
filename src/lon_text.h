@@ -140,6 +140,7 @@ struct StatusFacts {
     std::string transport;       // transport_line()
     session::Status session;
     std::optional<std::size_t> unopened; // product instances, when card data is loaded
+    std::string folder;                  // finddir::describe: the Legends of Norrath folder in use ("": no line)
     std::string card_data;               // a short description of the card data's state
     session::Millis now = 0;             // the time the session was pulsed with, for "logged in N s ago"
 };
@@ -156,6 +157,7 @@ struct DebugFacts {
     std::string transport;       // transport_line()
     std::string session_line;    // session::Session::debug_line()
     std::string last_failure;
+    std::string folder; // finddir::describe ("": no line)
     std::string card_data;
     std::vector<session::TraceEntry> trace; // session::Session::trace(), oldest first
     std::uint64_t trace_total = 0;

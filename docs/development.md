@@ -39,12 +39,13 @@ or corner to resize it; the size is kept. It has:
   sort (set and collector number, name, rarity, count), with the totals. A card's tooltip gives its whole name, set
   and number, rarity, type, and how many you have and how many of those are not tradable. Sets have the names the
   game's own set filter gives them (Oathbound ... Debt of the Ratonga); a set it does not name shows as "Set 16".
-  Filters and sort last for the session (they are not saved). Without `client_dir` the tab still lists your cards,
-  by archetype number and without pictures, and says so.
+  Filters and sort last for the session (they are not saved). Without a Legends of Norrath folder the tab still
+  lists your cards, by archetype number and without pictures, and says so (it asks for `/lon set client_dir` only when
+  no folder was set or found; a folder whose card data did not load points to `/lon status`).
 - **A card's detail**: a click on a card in Last opened or Collection shows it over the grid (below). For an
   EverQuest loot card you own it has a Redeem button (see "Redeeming a loot card").
 
-The pictures come from your own `cards.rcc` (in `client_dir`). The plugin copies the ones the window shows, as they
+The pictures come from your own `cards.rcc` (in the Legends of Norrath folder). The plugin copies the ones the window shows, as they
 are in that file, into `ui/modern/cache/` in its own folder, where the window can load them: at most 400 files and
 64 MB, the least recently shown removed first, one written per pulse. Deleting the folder is safe; it is made again.
 
@@ -163,29 +164,58 @@ a relay may have its TCP port closed, which would only cost a wait. `/lon set tr
 - For a server that offers its card game only through its relay: a Hailstone version with WebSocket support for
   plugins (`ws_open`, added later in ABI 4). On Linux and macOS that support uses the system's libcurl, 8.14.0 or
   later with `ws`/`wss` support; on Windows, WinHTTP. An older client still runs the plugin, with raw TCP only.
-- For card names: your own copy of the Legends of Norrath folder (the one with `data/archetypes/index.dat`), set with
-  `/lon set client_dir`. Without it the plugin still works, but shows archetype numbers instead of names, and cannot
-  tell packs from cards, so `/lon packs` and `/lon open` need it.
+- For card names: your own copy of the Legends of Norrath folder (the one with `data/archetypes/index.dat`), found by
+  itself or set with `/lon set client_dir` (below). Without it the plugin still works, but shows archetype numbers
+  instead of names, and cannot tell packs from cards, so `/lon packs` and `/lon open` need it.
 
 The plugin only reads that folder; it never writes into it.
+
+## Finding the Legends of Norrath folder
+
+`lon_finddir` chooses the folder, once when it is first needed (the window, a command, the card data) and again after
+`/lon set client_dir`; never per frame:
+
+1. `client_dir`, when the player set it, always wins, as it is.
+2. Else the EverQuest folder the player picked in Hailstone. The SDK has no host function for it (nor has the
+   windows' Lua; `${MacroQuest.Path[...]}` answers only `config` and `resources`). The client keeps it as
+   `assets.path` in `hailstone.ini`, in its data folder, which also holds `plugins/<name>/`, the folder
+   `host->config_dir` gives. So the plugin reads the head of `<config_dir>/../../hailstone.ini` (at most 256 KiB,
+   read-only), takes that one key out of it the way the client reads it (`key=value` lines, trimmed, comments and
+   section lines skipped, the last one wins; a line cut by the bound is dropped), and uses nothing else from it. The
+   value is UTF-8 on every platform (the client's Windows build runs with the UTF-8 code page).
+3. That value must pass what a typed `client_dir` passes (no control characters, at most 4096 bytes, a full path, an
+   existing folder). Inside it the plugin looks for `LegendsOfNorrath` with `data/archetypes/index.dat` in it: by that
+   name first, then in any letter case on a case-sensitive file system, comparing the names of no more than 65,536
+   entries (a real EverQuest folder has thousands). When that many were looked at without a match and there
+   are more, it says the folder has too many entries to search, not that there is none. The folder found passes the
+   same checks. A value that cannot be a path (on Windows, text that is not UTF-8) counts as an unusable EverQuest
+   folder; an entry whose name cannot be read as text is skipped.
+
+What it does not see: an EverQuest folder given to the client with `--game-dir` or `EQ_GAME_DIR` (not saved), and a
+data folder laid out otherwise than `<data>/plugins/<name>/` beside `<data>/hailstone.ini`. Then nothing is found, and
+`/lon set client_dir` still works.
+
+`/lon status` and `/lon debug` say which folder is in use and whether it was set or found, or why none was found (the
+path is the player's own, shown only in their chat window). The log says only which of the three it was, never the
+path. The window's status line asks for `/lon set client_dir` only when nothing was set or found.
 
 ## Commands
 
 | Command | |
 |---|---|
 | `/lon` | open the card window (above); connects when not connected. Without the plugin windows (no `ui` capability) it does what `/lon status` does |
-| `/lon status` | whether the server announced a card service; the connection; how far the collection has come in; how many cards and unopened packs and decks you have. Connects when not connected |
+| `/lon status` | whether the server announced a card service; the connection; how far the collection has come in; how many cards and unopened packs and decks you have; the Legends of Norrath folder in use, set or found, or why none was found. Connects when not connected |
 | `/lon packs` | your unopened packs and decks, numbered, with their names and how many you have |
 | `/lon collection [text]` | how many cards you have, and the first ones whose name, keywords or rules text hold the text (all of them without a text) |
 | `/lon card <name or number>` | a card's detail in the chat (above): the exact name first, then a name that starts with the text, then one that holds it; an archetype number works too. Says how many other cards matched |
 | `/lon open <index> [count]` | open `count` (default 1, at most 4) of the product with that number in the last `/lon packs` list |
 | `/lon redeem <name or number>` | the confirmation for redeeming that loot card (above); nothing is sent yet |
 | `/lon redeem confirm` | sends the redeem `/lon redeem` asked about, within 60 seconds of it |
-| `/lon set client_dir <path>` | the Legends of Norrath folder, as a full path; `/lon set client_dir` alone clears it |
+| `/lon set client_dir <path>` | the Legends of Norrath folder, as a full path; `/lon set client_dir` alone clears it, and the plugin finds the folder by itself again |
 | `/lon set transport auto\|relay\|tcp` | how to reach the card service (above); counts from the next connection |
 | `/lon close` | end the connection |
 | `/lon help` | list the commands |
-| `/lon debug` | diagnostics: the announcement (host, port, flags, the relay's address without any query), the transport (relay over WebSocket or raw TCP) and its last error, messages the plugin skipped, the last failure, the card data |
+| `/lon debug` | diagnostics: the announcement (host, port, flags, the relay's address without any query), the transport (relay over WebSocket or raw TCP) and its last error, messages the plugin skipped, the last failure, the Legends of Norrath folder (as `/lon status`), the card data |
 | `/lon debug card <number>` | the card's own properties as the file holds them, at most 64, and its parent |
 
 Long lists are cut short with "... and N more". When the connection fails, one line says why; the plugin does not
@@ -195,7 +225,14 @@ reconnect by itself. Type `/lon` again.
 
 `client_dir` and `transport`, saved as `lon.ini` in the plugin's own folder (the folder the client gives the plugin for its
 files). Nothing secret is ever written: the session the server hands out is kept in memory only, never logged and never
-shown, not even by `/lon debug`.
+shown, not even by `/lon debug`. An empty `client_dir` means: find the folder (above).
+
+`host->config_dir` is `<data>/plugins/lon/` whether the add-on manager installed the plugin or it was copied by hand.
+The add-on manager replaces and removes only the files a release shipped (`lon.so` or `lon.dll`, `ui/modern/lon.lua`):
+`lon.ini` and `ui/modern/cache/` stay through an update and a removal, and an install goes in beside them when the
+folder holds no library. It refuses to install over a hand copy that still has its library; deleting just the library
+keeps the settings. The client has no other place meant for a plugin's own settings (`server_config_dir` and
+`character_config_dir` are per server and per character), so `lon.ini` stays where it is.
 
 ## Permissions
 
@@ -262,6 +299,7 @@ Each part is a `.cpp` and `.h` pair in `src/` (`lon_plugin` is a `.cpp` alone); 
 | `lon_inflate`, `lon_rcc`, `lon_carddata` | the card names and properties from the game's own files |
 | `lon_carddetail` | a card made readable: numbers, type line, keywords, rules and flavor text as paragraphs, set names |
 | `lon_redeem` | which loot cards may be redeemed, which copy, and the confirmation and answer texts |
+| `lon_finddir` | which Legends of Norrath folder is read: the player's `client_dir`, else the one in the EverQuest folder Hailstone's settings name |
 | `lon_collection` | a saved collection file |
 | `lon_text` | the `/lon` command line and the chat lines |
 | `lon_view` | what the card window shows: rows, cards, the collection's filtered and sorted list, counts, the status line, and a revision |

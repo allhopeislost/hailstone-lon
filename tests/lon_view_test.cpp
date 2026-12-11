@@ -356,7 +356,29 @@ TEST_CASE("view: the status line") {
 
     f.client_dir_set = false;
     CHECK(status(f).kind == StatusKind::needs_client_dir);
+    CHECK(status(f).text.find("/lon set client_dir") != std::string::npos);
     CHECK(std::string(to_string(StatusKind::needs_client_dir)) == "needs_client_dir");
+}
+
+TEST_CASE("view: the collection asks for the folder only when none is in use") {
+    Inputs in;
+    in.status.client_dir_set = false;
+    View v = build(in, nullptr, nullptr);
+    CHECK(v.folder_missing);
+    CHECK(v.names_missing);
+
+    // A folder found (or set) whose card data did not load: names are missing, the folder is not.
+    in.status.client_dir_set = true;
+    v = build(in, nullptr, nullptr);
+    CHECK_FALSE(v.folder_missing);
+    CHECK(v.names_missing);
+    in.status.session.phase = session::Phase::ready;
+    CHECK(status(in.status).kind == StatusKind::card_data);
+
+    in.status.cards_loaded = true;
+    v = build(in, nullptr, nullptr);
+    CHECK_FALSE(v.folder_missing);
+    CHECK_FALSE(v.names_missing);
 }
 
 TEST_CASE("view: the notice is made printable and cut") {

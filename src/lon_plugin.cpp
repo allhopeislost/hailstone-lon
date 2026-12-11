@@ -2,8 +2,8 @@
 // This file is the glue to the client's SDK only: it feeds the announcement packet to lon_announce, drives the session
 // (lon_session) from the pulse over the client's sockets (lon_transport_host), loads the card names (lon_carddata) on
 // first use, writes what lon_text formats into the chat window, and feeds the card window (ui/modern/lon.lua) what
-// lon_view builds, with pictures lon_artcache writes into the window's folder. It makes no OS calls of its own (files
-// go through the standard library).
+// lon_view builds, with pictures lon_artcache writes into the window's folder. Which Legends of Norrath folder it reads
+// is lon_finddir's choice. It makes no OS calls of its own (files go through the standard library).
 
 #include "hailstone_plugin.h"
 
@@ -30,6 +30,7 @@ HAILSTONE_PLUGIN
 #include "lon_artcache.h"
 #include "lon_carddata.h"
 #include "lon_carddetail.h"
+#include "lon_finddir.h"
 #include "lon_rcc.h"
 #include "lon_redeem.h"
 #include "lon_session.h"
@@ -51,10 +52,8 @@ constexpr std::size_t kHostPathBufferSize = 4096;
 constexpr int kLogDebug = 0; // host->log levels run 0 debug .. 3 error
 constexpr int kLogInfo = 1;
 constexpr int kLogWarning = 2;
-// The card files below client_dir (lon_carddata.h).
-constexpr std::string_view kDataDir = "data";
-constexpr std::string_view kArchetypesDir = "archetypes";
-constexpr std::string_view kIndexFile = "index.dat";
+// The card files below client_dir (lon_carddata.h, lon_finddir.h).
+constexpr std::string_view kIndexFile = lon::finddir::kIndexFile;
 // The record behind login map key 4 (lon_session.h kLoginPairActionIndexKey), beside index.dat.
 constexpr std::string_view kActionIndexFile = "actionIndex.dat";
 // The picture bundle in client_dir (lon_rcc.h); every card and product picture the window shows is in it.
@@ -88,9 +87,7 @@ void log_line(int level, const std::string& text) {
     if (host && host->log) host->log(host->host, level, text.c_str());
 }
 
-fs::path path_from_utf8(std::string_view text) {
-    return fs::path(std::u8string(reinterpret_cast<const char8_t*>(text.data()), text.size()));
-}
+fs::path path_from_utf8(std::string_view text) { return lon::finddir::path_from_utf8(text); }
 
 // host->config_dir: the plugin's own folder for its files (docs/plugins.md, "Where plugins and scripts keep their
 // files"). Empty when the client gives none.
@@ -100,6 +97,20 @@ fs::path plugin_dir() {
     const int n = host->config_dir(host->host, buf.data(), buf.size());
     if (n <= 0 || static_cast<std::size_t>(n) >= buf.size()) return {};
     return path_from_utf8(std::string_view(buf.data(), static_cast<std::size_t>(n)));
+}
+
+// The head of the client's settings file (lon_finddir.h), at most kMaxClientSettingsBytes and one byte more, so
+// that settings_value can tell a cut file; nullopt when there is none or it cannot be read. Read-only; nothing else
+// is taken from it than lon_finddir's one key.
+std::optional<std::string> client_settings_text(const fs::path& plugin_folder) {
+    const fs::path file = lon::finddir::client_settings_file(plugin_folder);
+    if (file.empty()) return std::nullopt;
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return std::nullopt;
+    std::string text(lon::finddir::kMaxClientSettingsBytes + 1, '\0');
+    in.read(text.data(), static_cast<std::streamsize>(text.size()));
+    text.resize(static_cast<std::size_t>(std::max<std::streamsize>(0, in.gcount())));
+    return text;
 }
 
 // The server this login is on (host->server_info, needs `read`): its name, login host and world, or "" before the
@@ -237,6 +248,7 @@ class Lon {
 public:
     void initialize() {
         const fs::path dir = plugin_dir();
+        plugin_folder_ = dir;
         settings_file_ = dir;
         if (!settings_file_.empty()) settings_file_ /= path_from_utf8(kSettingsFileName);
         load_settings();
@@ -391,7 +403,7 @@ private:
         // The SDK gives no EQ account name, so the user name stays empty (docs/development.md "Not there yet"); the
         // original sends one in the gateway request. The card game inside EverQuest calls itself "EQ".
         config.login_client = std::string(lon::session::kLoginClientEverQuest);
-        if (!settings_.client_dir.empty()) {
+        if (!client_dir().empty()) {
             const fs::path dir = archetypes_dir();
             config.card_index_value = first_compact(dir / path_from_utf8(kIndexFile));
             config.action_index_value = first_compact(dir / path_from_utf8(kActionIndexFile));
@@ -436,9 +448,33 @@ private:
 
     // --- Card data ---
 
-    fs::path archetypes_dir() const {
-        if (settings_.client_dir.empty()) return {};
-        return path_from_utf8(settings_.client_dir) / path_from_utf8(kDataDir) / path_from_utf8(kArchetypesDir);
+    // The Legends of Norrath folder in use (lon_finddir choose): the player's client_dir, else the one found in the
+    // EverQuest folder. Looked for once, when first needed, and again after /lon set client_dir; never per frame.
+    const lon::finddir::Folder& folder() {
+        if (!folder_chosen_) {
+            try {
+                folder_ = lon::finddir::choose(settings_.client_dir, settings_.client_dir.empty()
+                                                                         ? client_settings_text(plugin_folder_)
+                                                                         : std::nullopt);
+            } catch (...) {
+                // (choose never throws; reading the settings file may, e.g. out of memory)
+                folder_ = lon::finddir::Folder{lon::finddir::Source::none, {}, lon::finddir::Miss::no_settings_file};
+            }
+            folder_chosen_ = true;
+            // (where it came from only: the path is the player's, shown to them in the chat, not logged)
+            log_line(kLogDebug, std::string("lon: Legends of Norrath folder: ") +
+                                    (folder_.source == lon::finddir::Source::player  ? "set by the player"
+                                     : folder_.source == lon::finddir::Source::found ? "found in the EverQuest folder"
+                                                                                     : "not found"));
+        }
+        return folder_;
+    }
+
+    const std::string& client_dir() { return folder().dir; }
+
+    fs::path archetypes_dir() {
+        if (client_dir().empty()) return {};
+        return lon::finddir::archetypes_dir(path_from_utf8(client_dir()));
     }
 
     // Loads the card names once per client_dir, on first use. One pass reads and inflates every card record.
@@ -446,8 +482,8 @@ private:
         if (cards_tried_) return;
         cards_tried_ = true;
         cards_.reset();
-        if (settings_.client_dir.empty()) {
-            cards_state_ = "not set (/lon set client_dir <path>); archetype numbers are shown instead of names";
+        if (client_dir().empty()) {
+            cards_state_ = "no Legends of Norrath folder; archetype numbers are shown instead of names";
             return;
         }
         const fs::path dir = archetypes_dir();
@@ -498,6 +534,7 @@ private:
         f.now = now_ms();
         f.transport = transport_line();
         if (cards_ && ready()) f.unopened = lon::text::total_count(products());
+        f.folder = lon::finddir::describe(folder());
         f.card_data = cards_state_;
         chat_lines(lon::text::status_lines(f));
     }
@@ -670,6 +707,7 @@ private:
             }
         }
         settings_.client_dir = value;
+        folder_chosen_ = false; // chosen again at the next use (folder()); cleared, it is looked for again
         cards_tried_ = false;
         cards_.reset();
         cards_state_.clear();
@@ -681,6 +719,7 @@ private:
         const bool saved = save_settings();
         if (settings_.client_dir.empty()) {
             chat(saved ? "client_dir cleared." : "client_dir cleared for now; the settings file could not be written.");
+            chat(lon::finddir::describe(folder()));
             return;
         }
         std::string line = "client_dir set to " + lon::text::printable(settings_.client_dir, lon::text::kMaxPathBytes);
@@ -712,6 +751,7 @@ private:
         f.announce_reason = announce_reason_;
         f.session_line = session_.debug_line();
         f.last_failure = last_failure_;
+        f.folder = lon::finddir::describe(folder());
         f.card_data = cards_state_;
         f.trace.assign(session_.trace().begin(), session_.trace().end());
         f.trace_total = session_.trace_total();
@@ -1203,7 +1243,7 @@ private:
             f.announce_reason = announce_reason_;
         }
         f.session = session_.status();
-        f.client_dir_set = !settings_.client_dir.empty();
+        f.client_dir_set = !client_dir().empty(); // (set by the player or found)
         f.cards_loaded = cards_.has_value();
         f.card_data = cards_state_;
         if (cards_ && ready()) f.unopened = lon::text::total_count(products_);
@@ -1293,6 +1333,7 @@ private:
         o.field("another_name", v.another_name);
         o.field("collection_ready", v.collection_ready);
         o.field("names_missing", v.names_missing);
+        o.field("folder_missing", v.folder_missing);
         o.field("collection_revision", static_cast<std::int64_t>(v.collection_revision));
         o.key("grid");
         o.table();
@@ -1349,9 +1390,9 @@ private:
         if (!cards_) return std::nullopt;
         if (!bundle_tried_) {
             bundle_tried_ = true;
-            if (!settings_.client_dir.empty()) {
+            if (!client_dir().empty()) {
                 lon::rcc::Bundle::OpenResult r =
-                    lon::rcc::Bundle::open(path_from_utf8(settings_.client_dir) / path_from_utf8(kCardBundle));
+                    lon::rcc::Bundle::open(path_from_utf8(client_dir()) / path_from_utf8(kCardBundle));
                 if (r.bundle) bundle_.emplace(std::move(*r.bundle));
                 else log_line(kLogWarning, "lon: cards.rcc: " + lon::text::printable(r.error));
             }
@@ -1414,6 +1455,9 @@ private:
     std::string last_failure_;
     lon::text::Settings settings_;
     fs::path settings_file_;
+    fs::path plugin_folder_; // host->config_dir
+    lon::finddir::Folder folder_; // folder(): valid once folder_chosen_
+    bool folder_chosen_ = false;
 
     // The card window.
     bool window_ = false; // its functions were offered

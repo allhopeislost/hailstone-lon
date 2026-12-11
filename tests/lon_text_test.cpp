@@ -235,6 +235,13 @@ TEST_CASE("text: status lines") {
     lines = status_lines(f);
     CHECK(lines[0].find("bad port") != std::string::npos);
     CHECK(lines[1].find("(refused)") != std::string::npos);
+
+    // The folder's line, when given, comes just before the card data's.
+    f.folder = "Legends of Norrath folder: /games/LoN (set with /lon set client_dir)";
+    lines = status_lines(f);
+    REQUIRE(lines.size() >= 2);
+    CHECK(lines[lines.size() - 2] == f.folder);
+    CHECK(lines.back() == "Card data: not set");
 }
 
 TEST_CASE("text: debug lines") {
@@ -256,6 +263,11 @@ TEST_CASE("text: debug lines") {
     REQUIRE(lines.size() == 6);
     CHECK(lines[1] == "relay: wss://relay.example.org:443/");
     CHECK(lines[2] == "transport: raw TCP");
+    f.folder = "Legends of Norrath folder: not found";
+    lines = debug_lines(f);
+    REQUIRE(lines.size() == 7);
+    CHECK(lines[5] == "Legends of Norrath folder: not found");
+    CHECK(lines[6] == "card data: not set");
 }
 
 TEST_CASE("text: help") { CHECK(help_lines().size() >= 5); }

@@ -417,6 +417,7 @@ std::vector<std::string> status_lines(const StatusFacts& facts) {
                           " items (packs cannot be told apart without card data)");
         }
     }
+    if (!facts.folder.empty()) out.push_back(facts.folder);
     out.push_back("Card data: " + facts.card_data);
     return out;
 }
@@ -437,6 +438,7 @@ std::vector<std::string> debug_lines(const DebugFacts& facts) {
     out.push_back(printable(facts.session_line, kMaxShownTextBytes * 2));
     out.push_back("last failure: " +
                   (facts.last_failure.empty() ? std::string("none") : printable(facts.last_failure)));
+    if (!facts.folder.empty()) out.push_back(facts.folder);
     out.push_back("card data: " + facts.card_data);
     if (!facts.trace.empty()) {
         const std::size_t shown = std::min(facts.trace.size(), kMaxTraceLines);
@@ -465,7 +467,8 @@ std::vector<std::string> help_lines() {
         "/lon card <name or number> - a card's type, numbers, keywords, rules text and flavor text",
         "/lon open <index> [count] - open that pack (count up to " + std::to_string(kMaxOpenPerCommand) + ")",
         "/lon redeem <name or number> - redeem an EverQuest loot card you own; /lon redeem confirm sends it",
-        "/lon set client_dir <path> - the Legends of Norrath folder, for card names (empty clears)",
+        "/lon set client_dir <path> - the Legends of Norrath folder, for card names (empty: find it in the "
+        "EverQuest folder again)",
         "/lon set transport auto|relay|tcp - how to reach the card service (auto: the relay when offered, else TCP)",
         "/lon close - end the connection",
         "/lon debug - diagnostics; /lon debug card <number> - a card's raw properties",

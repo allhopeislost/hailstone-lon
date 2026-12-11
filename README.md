@@ -22,7 +22,8 @@ game and a card window opens.
 2. **A server that runs the card game.** Not every server does. If yours does not, `/lon` tells you so.
    Your server must also allow player plugins. If `/lon` is an unknown command, it does not.
 3. **Your own copy of Legends of Norrath.** This is the `LegendsOfNorrath` folder that came with EverQuest. The
-   plugin reads the card names, texts and pictures from it. The plugin never changes anything in that folder.
+   plugin reads the card names, texts and pictures from it. It finds the folder by itself. It never changes anything
+   in that folder.
 
 Good to know:
 
@@ -32,7 +33,7 @@ Good to know:
 
 ## Installing
 
-> **Version 0.1.0 is a test version, for Linux and Windows.** The Linux version has been tried in the game. The
+> **This is a test version, for Linux and Windows.** The Linux version has been tried in the game. The
 > Windows version has only been built: nobody has run it yet.
 
 **With Hailstone's add-on manager**
@@ -49,16 +50,29 @@ needs Hailstone source code that is not in a release yet.
 2. Copy the `lon` folder from inside the `build` folder (`build/lon`) into the `plugins` folder of your Hailstone
    folder.
 
-**After installing, once**
+**From a copy by hand to the add-on manager.** The add-on manager does not install over a copy you put in by hand.
+Delete only `lon.so` (`lon.dll` on Windows) from `plugins/lon` in your Hailstone folder, then install. Your settings
+in that folder are kept.
 
-Log in and tell the plugin where your Legends of Norrath folder is. That is the folder with a `data` folder and
-`cards.rcc` in it. Type this in the chat window, with your own folder:
+**Updates** keep your settings.
+
+## Your Legends of Norrath folder
+
+You normally do not have to type anything. The plugin looks in the EverQuest folder you picked in Hailstone, and
+uses the `LegendsOfNorrath` folder in it. `/lon status` shows which folder it uses.
+
+If your Legends of Norrath folder is somewhere else, the plugin cannot find it. `/lon status` then says "not found".
+Tell the plugin where it is. That is the folder with a `data` folder and `cards.rcc` in it. Type this in the chat
+window, with your own folder:
 
 ```
-/lon set client_dir /home/you/EverQuest/LegendsOfNorrath
+/lon set client_dir /home/you/Games/LegendsOfNorrath
 ```
 
-On Windows a folder looks like `C:\EverQuest\LegendsOfNorrath`.
+On Windows a folder looks like `C:\Games\LegendsOfNorrath`.
+
+A folder you set always wins. To let the plugin find it by itself again, type `/lon set client_dir` with nothing
+after it.
 
 ## Using it
 
@@ -130,7 +144,7 @@ placeholders: type your own, without the `<` and `>`.
 |---|---|
 | "This server has not announced a card game service" | Your server does not run the card game, or has not told the client about it yet. Log in again and retry. |
 | "The card service is reached through its wss:// relay, which needs a Hailstone version with WebSocket support for plugins" | Your server offers the card game only through a secure web connection, and your Hailstone version cannot make one for plugins. You need a newer version. |
-| Numbers instead of card names, and no pictures | The plugin does not know where your Legends of Norrath folder is. Set it with `/lon set client_dir <your folder>` (see "Installing"). |
+| Numbers instead of card names, and no pictures | The plugin did not find your Legends of Norrath folder. `/lon status` says why. Set it with `/lon set client_dir <your folder>` (see "Your Legends of Norrath folder"). |
 | The connection failed | The plugin does not reconnect by itself. Type `/lon` again. |
 | The window does not open | The card window needs the Modern UI pack. The chat commands work without it. |
 
@@ -142,7 +156,11 @@ login details or any password.
 - The plugin asks for no password and stores none.
 - It connects only to the card game service your server announces, and to the address that service sends it on to.
   It does this only after you type `/lon` or open the card window.
-- It saves two settings in its own folder: where your Legends of Norrath folder is, and how to connect.
+- It reads one setting from Hailstone's own settings file (`hailstone.ini`): where your EverQuest folder is. It uses
+  that only to look for the Legends of Norrath folder in it. It uses nothing else from that file and never changes
+  it.
+- It saves two settings in its own folder: where your Legends of Norrath folder is, if you set it, and how to
+  connect.
 - It keeps copies of the card pictures in a `cache` folder (`ui/modern/cache` in the plugin's folder). You can delete
   the `cache` folder; it is made again.
 

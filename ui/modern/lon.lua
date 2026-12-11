@@ -821,8 +821,10 @@ local function drawCollection(v, w, s)
     colored(C.muted, v.status_kind == "idle" and "Not connected: your cards show here once you connect." or v.status)
     return
   end
-  if v.names_missing then
+  if v.folder_missing then
     colored(C.faint, "Names and pictures need your Legends of Norrath folder: /lon set client_dir <path>")
+  elseif v.names_missing then
+    colored(C.faint, "Card names and pictures could not be read: /lon status says why.")
   end
   if (v.owned_kinds or 0) == 0 then
     colored(C.muted, "Your collection is empty.")

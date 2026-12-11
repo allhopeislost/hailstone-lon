@@ -138,7 +138,7 @@ struct StatusFacts {
     text::Service service = text::Service::not_announced;
     std::string announce_reason;
     session::Status session;
-    bool client_dir_set = false;
+    bool client_dir_set = false;        // a Legends of Norrath folder is in use: the player's client_dir or one found
     bool cards_loaded = false;
     std::string card_data;              // the card data's state, as /lon status shows it
     std::optional<std::size_t> unopened; // product instances, once ready with card data
@@ -467,6 +467,7 @@ struct View {
     // Collection tab
     bool collection_ready = false; // the session holds the whole collection (also without card data)
     bool names_missing = false;    // no card data: numbers for names, no pictures
+    bool folder_missing = false;   // no Legends of Norrath folder, set or found (names_missing then too)
     std::uint64_t collection_revision = 0;
     std::size_t owned_kinds = 0;
     CollectionTotals collection_totals;
