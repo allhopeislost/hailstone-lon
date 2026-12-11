@@ -385,13 +385,17 @@ CardDetail card_detail(const cards::CardDb& db, std::int32_t archetype) {
     if (!d.type.empty()) line.push_back(d.type);
     if (const std::vector<std::int32_t>* traits = int_list(db, id, kKeyTraits)) {
         std::unordered_set<std::int32_t> seen;
+        std::size_t named = 0; // traits on the line (the type, when there is one, is not counted)
         for (const std::int32_t t : *traits) {
             if (t == kTraitLight || t == kTraitShadow) {
                 if (d.alignment.empty()) d.alignment = trait_name(t);
-                continue;
+                continue; // (the alignment may come after the cap is reached)
             }
-            if (line.size() >= kMaxTraits + 1 || !seen.insert(t).second) continue;
-            if (const char* name = trait_name(t)) line.emplace_back(name);
+            if (named >= kMaxTraits || !seen.insert(t).second) continue;
+            if (const char* name = trait_name(t)) {
+                line.emplace_back(name);
+                ++named;
+            }
         }
     }
     d.type_line = std::string(cut_utf8(join(line, ", "), kMaxLineBytes));

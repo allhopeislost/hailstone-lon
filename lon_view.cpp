@@ -5,6 +5,8 @@
 #include <limits>
 #include <map>
 
+#include "lon_redeem.h"
+
 namespace lon::view {
 
 namespace {
@@ -60,6 +62,7 @@ const char* to_string(Action action) {
     case Action::close: return "close";
     case Action::filter: return "filter";
     case Action::clear: return "clear";
+    case Action::redeem: return "redeem";
     case Action::tab: break;
     }
     return "tab";
@@ -67,7 +70,7 @@ const char* to_string(Action action) {
 
 std::optional<Action> action_from(std::string_view text) {
     for (Action a : {Action::open, Action::again, Action::connect, Action::close, Action::tab, Action::filter,
-                     Action::clear}) {
+                     Action::clear, Action::redeem}) {
         if (text == to_string(a)) return a;
     }
     return std::nullopt;
@@ -175,8 +178,10 @@ Summary summarize(const Delivery& delivery, const cards::CardDb* db) {
             continue;
         }
         const bool loot = text::is_loot(*db, archetype);
-        const bool foil = !loot && db->foil_info(archetype).foil;
+        const bool redeemed = text::is_redeemed(*db, archetype);
+        const bool foil = !loot && !redeemed && db->foil_info(archetype).foil;
         if (loot) s.loot += n;
+        if (redeemed) s.redeemed += n;
         if (foil) s.foil += n;
         const RarityInfo* r = rarity_info(text::rarity_of(*db, archetype));
         switch (r ? r->rank : RarityRank::other) {
@@ -199,6 +204,7 @@ std::string summary_text(const Summary& s) {
     add_part(out, s.other, "other");
     add_part(out, s.foil, "foil");
     add_part(out, s.loot, "loot");
+    add_part(out, s.redeemed, "redeemed");
     add_part(out, s.products, s.products == 1 ? "product" : "products");
     if (out.empty()) add_part(out, s.common, "common");
     return out;
@@ -272,7 +278,8 @@ Status status(const StatusFacts& f) {
 
 bool open_wait_over(session::Millis since, session::Millis now) { return now - since >= kOpenNoticeLifetimeMs; }
 
-std::string current_notice(const Notice& notice, session::Phase phase, session::Millis now, bool open_pending) {
+std::string current_notice(const Notice& notice, session::Phase phase, session::Millis now, bool open_pending,
+                           bool redeem_pending) {
     if (notice.text.empty()) return {};
     switch (notice.kind) {
     case NoticeKind::connecting:
@@ -281,6 +288,7 @@ std::string current_notice(const Notice& notice, session::Phase phase, session::
     case NoticeKind::opening:
         return open_pending && phase == session::Phase::ready && !open_wait_over(notice.since, now) ? notice.text
                                                                                                    : std::string();
+    case NoticeKind::redeeming: return redeem_pending ? notice.text : std::string();
     case NoticeKind::report: break;
     }
     return now - notice.since < kNoticeLifetimeMs ? notice.text : std::string();
@@ -293,6 +301,7 @@ View build(const Inputs& in, const cards::CardDb* db, const PictureFor& pictures
     v.open_serial = in.open_serial;
     v.status = status(in.status);
     v.notice = text::printable(in.notice, kMaxNoticeBytes);
+    v.redeem_pending = in.redeem_pending;
     v.packs = pack_rows(in.products);
     v.pack_total = text::total_count(in.products);
     v.collection_ready = in.status.session.phase == session::Phase::ready;
@@ -326,7 +335,8 @@ View build(const Inputs& in, const cards::CardDb* db, const PictureFor& pictures
             const cards::Card* card = db->find(a);
             c.product = is_product(card);
             c.loot = !c.product && text::is_loot(*db, a);
-            c.foil = !c.product && !c.loot && db->foil_info(a).foil;
+            c.redeemed = !c.product && text::is_redeemed(*db, a);
+            c.foil = !c.product && !c.loot && !c.redeemed && db->foil_info(a).foil;
             if (c.product) {
                 c.rarity = product_label(card->product);
                 c.border = Border::other;
@@ -386,10 +396,10 @@ bool passes(const CollectionEntry& e, const Filter& f, const std::string& needle
     switch (f.kind) {
     case KindFilter::all: break;
     case KindFilter::cards:
-        if (e.product || e.loot) return false;
+        if (e.product || e.loot || e.redeemed) return false;
         break;
     case KindFilter::loot:
-        if (!e.loot) return false;
+        if (!e.loot && !e.redeemed) return false;
         break;
     case KindFilter::products:
         if (!e.product) return false;
@@ -420,6 +430,7 @@ std::string cell_tip(const CollectionEntry& e) {
     }
     if (e.foil) line += line.empty() ? "Foil" : ", foil";
     if (e.loot) line += line.empty() ? "Loot" : ", loot";
+    if (e.redeemed) line += line.empty() ? "Redeemed" : ", redeemed";
     if (!line.empty()) tip += "\n" + line;
     tip += "\nOwned: " + std::to_string(e.count);
     if (e.untradable > 0) tip += " (" + std::to_string(e.untradable) + " not tradable)";
@@ -556,7 +567,8 @@ std::vector<CollectionEntry> collection_entries(const session::Archetypes& owned
                 e.rarity_text = product_label(card->product);
             } else {
                 e.loot = text::is_loot(*db, archetype);
-                e.foil = !e.loot && db->foil_info(archetype).foil;
+                e.redeemed = text::is_redeemed(*db, archetype);
+                e.foil = !e.loot && !e.redeemed && db->foil_info(archetype).foil;
                 e.rarity = text::rarity_of(*db, archetype);
                 e.rarity_text = rarity_label(e.rarity);
                 e.type = type_label(*db, archetype);
@@ -664,6 +676,7 @@ std::vector<Cell> cells(std::span<const CollectionEntry> entries, std::span<cons
         c.border = e.border;
         c.foil = e.foil;
         c.loot = e.loot;
+        c.redeemed = e.redeemed;
         c.product = e.product;
         if (pictures) c.picture = pictures(e.archetype);
         out.push_back(std::move(c));
@@ -697,6 +710,7 @@ std::vector<std::string> collection_lines(std::span<const CollectionEntry> entri
         std::string line = "  " + (e.count > 1 ? std::to_string(e.count) + "x " : std::string()) + e.name;
         if (!e.rarity_text.empty()) line += " (" + e.rarity_text + ")";
         if (e.loot) line += " [loot]";
+        else if (e.redeemed) line += " [redeemed]";
         else if (e.foil) line += " [foil]";
         out.push_back(std::move(line));
     }
@@ -773,7 +787,7 @@ Owned owned_of(const session::Archetypes& owned, std::int32_t archetype) {
 }
 
 DetailView detail_view(const cards::CardDb* db, std::int32_t archetype, const Owned& owned,
-                       const PictureFor& pictures) {
+                       const PictureFor& pictures, std::optional<session::Millis> hold_left) {
     DetailView v;
     v.archetype = archetype;
     v.name = text::card_name(db, archetype);
@@ -792,7 +806,27 @@ DetailView detail_view(const cards::CardDb* db, std::int32_t archetype, const Ow
     const cards::Card* card = db->find(archetype);
     v.product = is_product(card);
     v.loot = !v.product && text::is_loot(*db, archetype);
-    v.foil = !v.product && !v.loot && db->foil_info(archetype).foil;
+    v.redeemed = !v.product && text::is_redeemed(*db, archetype);
+    v.foil = !v.product && !v.loot && !v.redeemed && db->foil_info(archetype).foil;
+    if (v.loot || v.redeemed) v.game = redeem::game_label(*db, archetype);
+    if (v.loot) {
+        const redeem::Verdict verdict = redeem::verdict(*db, archetype);
+        const redeem::Copies copies{owned.count, owned.untradable};
+        const std::optional<bool> copy = redeem::copy_to_use(copies);
+        if (verdict != redeem::Verdict::offer) {
+            v.redeem_note = redeem::refusal(verdict, v.game);
+        } else if (!owned.known) {
+            v.redeem_note = "Connect to the card service to redeem this card.";
+        } else if (!copy) {
+            v.redeem_note = "You have no copy of this card to redeem.";
+        } else if (hold_left) {
+            v.redeem_note = redeem::hold_text(*hold_left);
+        } else {
+            v.can_redeem = true;
+            v.redeem_tradable = *copy;
+            v.redeem_confirm = redeem::confirm_lines(v.name, copies, *copy);
+        }
+    }
     v.rarity = v.product ? product_label(card->product) : rarity_label(d.rarity);
     v.type_line = std::move(d.type_line);
     v.slot = std::move(d.slot);
@@ -848,8 +882,10 @@ std::vector<std::string> card_lines(const DetailView& d, std::size_t others, std
     if (!d.set_line.empty()) about += (about.empty() ? "" : ", ") + d.set_line;
     if (d.foil) about += about.empty() ? "foil" : ", foil";
     if (d.loot) about += about.empty() ? "loot" : ", loot";
+    if (d.redeemed) about += about.empty() ? "redeemed" : ", redeemed";
     if (!about.empty()) head += " (" + about + ")";
     add(head);
+    if (!d.game.empty()) add("  Loot for " + d.game + ".");
     if (!d.found) {
         add("  No card data for this card.");
     } else {
@@ -871,6 +907,7 @@ std::vector<std::string> card_lines(const DetailView& d, std::size_t others, std
         if (!flavor.empty()) add("  \"" + flavor + "\"");
     }
     if (!d.owned.empty()) add("  " + d.owned + ".");
+    if (!d.redeem_note.empty()) add("  " + d.redeem_note);
     if (others > 0) add("  " + std::to_string(others) + (others == 1 ? " other card matches." : " other cards match."));
     return lines;
 }

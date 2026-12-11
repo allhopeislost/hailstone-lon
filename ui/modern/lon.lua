@@ -6,7 +6,8 @@
 -- The plugin owns the data (lon_view.h): this file only lays it out. It asks the plugin through hs.Plugin("lon"):
 --   rev(open)        the view's revision, which moves only when what it shows changed
 --   view()           the whole view, asked for only when rev moved
---   act(name, a, b)  open / again / connect / close / tab / filter / clear
+--   act(name, a, b)  open / again / connect / close / tab / filter / clear / redeem (a: the card, b: the copy is a
+--                    tradable one; sent only after the player confirmed in the card's detail)
 --   cells(offset, count, pictures, anchor)   a window of the Collection's list (never the whole list)
 --   detail(list, index, expected)  one card of a grid's list ("collection" or "last", 0-based place), when a card
 --                    is clicked or stepped to, again while its picture is being written and when the list moved;
@@ -159,7 +160,7 @@ local function ask(open)
     row.openId = "Open##" .. row.id
   end
   for _, c in ipairs(v.cards) do
-    local tags = c.foil and "  [foil]" or (c.loot and "  [loot]" or "")
+    local tags = c.foil and "  [foil]" or (c.loot and "  [loot]" or (c.redeemed and "  [redeemed]" or ""))
     c.tip = c.rarity ~= "" and (c.name .. "\n" .. c.rarity .. tags) or (c.name .. tags)
     c.fit = nil
   end
@@ -241,8 +242,8 @@ local function drawCard(c, x0, y0, cw, ch, s, budget)
       T.Text((ax0 + ax1) / 2, (ay0 + ay1) / 2 - 7 * s, "...", C.faint, T.font.small, "center")
     end
   end
-  if c.foil or c.loot then
-    local label = c.loot and "LOOT" or "FOIL"
+  if c.foil or c.loot or c.redeemed then
+    local label = c.loot and "LOOT" or (c.redeemed and "REDEEMED" or "FOIL")
     local tw, th = T.TextSize(label, T.font.tiny)
     local tx1, ty0 = ax1 - 3 * s, ay0 + 3 * s
     ui.DrawRectFilled(tx1 - tw - 6 * s, ty0, tx1, ty0 + th + 2 * s, TAG_BG[1], TAG_BG[2], TAG_BG[3], TAG_BG[4], 2 * s)
@@ -277,13 +278,17 @@ local DETAIL_PARAGRAPH_GAP = 4
 local FOCUS_ROOT_AND_CHILDREN = 3 -- ui.IsWindowFocused flags: this window or one of its children
 local SPAN_COLORS = { plain = "text", bold = "heading", marker = "gold" }
 local FLAVOR_COLORS = { plain = "muted", bold = "muted", marker = "gold" }
-local detail = nil -- { list, index, expect, asked, listRev, nextAsk, data }
+local REDEEM_LABEL = "Redeem...##lonredeem"
+local REDEEM_YES = "Redeem##lonredeemyes"
+local REDEEM_NO = "Cancel##lonredeemno"
+local REDEEM_WAITING = "Waiting for the card service's answer..."
+local detail = nil -- { list, index, expect, asked, listRev, nextAsk, data, confirm }
 
 -- `id`: the clicked card, which the plugin checks is still at that place (0: any card).
 local function openDetail(list, index, id)
   if math.type(index) ~= "integer" or index < 0 then return end
   detail = { list = list, index = index, expect = math.type(id) == "integer" and id or 0, asked = nil,
-    listRev = nil, nextAsk = 0, data = nil }
+    listRev = nil, nextAsk = 0, data = nil, confirm = nil }
   ui.RedrawIn(0)
 end
 
@@ -348,8 +353,18 @@ local function takeDetail(r)
   addPart(about, r.rarity)
   if r.foil then addPart(about, "Foil") end
   if r.loot then addPart(about, "Loot") end
+  if r.redeemed then addPart(about, "Redeemed") end
   d.about = #about > 0 and table.concat(about, ", ") or nil
   d.owned = (r.owned or "") ~= "" and r.owned or nil
+  d.game = (type(r.game) == "string" and r.game ~= "") and ("Loot for " .. r.game) or nil
+  -- Redeem: the button and the confirmation's lines, or why not (lon_view.h DetailView)
+  d.canRedeem = r.can_redeem == true
+  d.redeemTradable = r.redeem_tradable == true
+  d.redeemNote = (type(r.redeem_note) == "string" and r.redeem_note ~= "") and r.redeem_note or nil
+  d.confirm = {}
+  for _, line in ipairs(type(r.redeem_confirm) == "table" and r.redeem_confirm or {}) do
+    if type(line) == "string" then d.confirm[#d.confirm + 1] = line end
+  end
   d.unknown = not r.known and "No card data for this card." or nil
   local kw = {}
   for i, k in ipairs(type(r.keywords) == "table" and r.keywords or {}) do
@@ -370,12 +385,16 @@ local function askDetail(listRev, now)
   -- (asked, even when no answer came: a failed call is tried again after POLL, not on every draw)
   d.nextAsk = now + POLL
   d.asked, d.listRev = d.index, listRev
-  if type(r) ~= "table" then return end
+  if type(r) ~= "table" then
+    d.data = nil -- (an earlier card's data must not stay under this place)
+    return
+  end
   -- no longer in the list, or another card at its place (the list was built again): back to the grid
   if not r.found then
     closeDetail()
     return
   end
+  if d.confirm ~= r.id then d.confirm = nil end -- a confirmation is for the card it was asked on
   d.expect = r.id
   d.data = takeDetail(r)
 end
@@ -471,6 +490,38 @@ local function drawDetail(v, x, w, s)
   end
   if d.about then atX(hx); ui.Dummy(0, 2 * s); atX(hx); colored(C.muted, d.about) end
   if d.owned then atX(hx); colored(C.muted, d.owned) end
+  if d.game then atX(hx); colored(C.muted, d.game) end
+  -- while a request waits, no confirmation stays open: it must not come back by itself, one click from a second send
+  if v.redeem_pending then detail.confirm = nil end
+  if d.canRedeem then
+    atX(hx)
+    ui.Dummy(0, 2 * s)
+    atX(hx)
+    if detail.confirm == d.id and not v.redeem_pending then
+      for i, line in ipairs(d.confirm) do
+        atX(hx)
+        colored(i == 1 and C.heading or C.text, line)
+      end
+      atX(hx)
+      if ui.Button(REDEEM_YES, DETAIL_BUTTON_W * s, K.ButtonH(s)) then
+        detail.confirm = nil
+        act("redeem", d.id, d.redeemTradable)
+      end
+      ui.SameLine()
+      if ui.Button(REDEEM_NO, DETAIL_BUTTON_W * s, K.ButtonH(s)) then detail.confirm = nil end
+    else
+      ui.BeginDisabled(v.redeem_pending == true)
+      if ui.Button(REDEEM_LABEL, DETAIL_BUTTON_W * s, K.ButtonH(s)) then detail.confirm = d.id end
+      ui.EndDisabled()
+      if v.redeem_pending then
+        atX(hx)
+        colored(C.faint, REDEEM_WAITING)
+      end
+    end
+  elseif d.redeemNote then
+    atX(hx)
+    colored(C.faint, d.redeemNote)
+  end
   ui.PopTextWrapPos()
 
   -- under both: the keywords, the rules text and the flavor text, the width of the detail

@@ -197,7 +197,9 @@ void FakeServer::on_gateway(std::int32_t handle, std::span<const std::byte> payl
 
 void FakeServer::on_server(std::int32_t handle, std::span<const std::byte> payload) {
     msg::Result<msg::Routed> routed = msg::split_routing(payload);
-    if (!routed || routed.value->routing != msg::Routing{}) {
+    const msg::Routing ecomm_routing{msg::kRoutingECommService, 0, 0};
+    const bool ecomm = routed && routed.value->routing == ecomm_routing;
+    if (!routed || (routed.value->routing != msg::Routing{} && !ecomm)) {
         bad_routing = true;
         return;
     }
@@ -205,6 +207,11 @@ void FakeServer::on_server(std::int32_t handle, std::span<const std::byte> paylo
     msg::Result<msg::Envelope> envelope = msg::peek(object);
     if (!envelope) {
         bad_message = true;
+        return;
+    }
+    // The store's routing for the redeem request, and for nothing else.
+    if ((envelope.value->class_id == msg::kClassRedeemItemGrant) != ecomm) {
+        bad_routing = true;
         return;
     }
     server_classes.push_back(envelope.value->class_id);
@@ -265,6 +272,24 @@ void FakeServer::on_server(std::int32_t handle, std::span<const std::byte> paylo
             for (InstanceId& card : cards) card.serial = next_serial_++;
             send_delivery(handle, next_delivery_id_++, cards);
         }
+        return;
+    }
+    case msg::kClassRedeemItemGrant: {
+        msg::Result<msg::RedeemItemGrant> request = msg::decode_redeem_item_grant(object);
+        if (!request) {
+            bad_message = true;
+            return;
+        }
+        redeem_requests.push_back(*request.value);
+        msg::RedeemItemGrant answer = *request.value;
+        answer.response = b_.redeem_response;
+        answer.error_code = b_.redeem_error;
+        if (b_.redeem_other_archetype) {
+            msg::RedeemItemGrant other = answer;
+            other.item_grant_archetype_id = *b_.redeem_other_archetype;
+            send_to(handle, msg::encode(other));
+        }
+        if (b_.answer_redeem) send_to(handle, msg::encode(answer));
         return;
     }
     default:

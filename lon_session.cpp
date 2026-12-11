@@ -158,6 +158,30 @@ const char* to_string(OpenResult result) {
     return "unknown";
 }
 
+const char* to_string(RedeemStart result) {
+    switch (result) {
+    case RedeemStart::sent: return "sent";
+    case RedeemStart::not_ready: return "the collection is not ready";
+    case RedeemStart::busy: return "another redeem is still waiting for its answer";
+    case RedeemStart::bad_archetype: return "not a card number";
+    case RedeemStart::not_held: return "the collection holds no such copy";
+    case RedeemStart::held:
+        return "an earlier redeem of this card has no known outcome, and a late answer to it could not be told from a "
+               "new one";
+    case RedeemStart::send_failed: return "the request could not be sent";
+    }
+    return "unknown";
+}
+
+const char* to_string(RedeemOutcome outcome) {
+    switch (outcome) {
+    case RedeemOutcome::granted: return "granted";
+    case RedeemOutcome::refused: return "refused";
+    case RedeemOutcome::unknown: return "unknown";
+    }
+    return "unknown";
+}
+
 // --- Session: life cycle ---
 
 Session::~Session() {
@@ -185,9 +209,12 @@ bool Session::start(Config config, Millis now) {
     archetypes_total_ = 0;
     pending_delivery_id_.reset();
     pending_delivery_mod_id_ = 0;
+    pending_redeem_.reset();
+    // (redeem_holds_ is kept: a hold ends by time only, kRedeemHoldMs)
     skipped_count_ = 0;
     skipped_ids_.clear();
-    events_.clear(); // events of an earlier run are not this run's
+    // Events of an earlier run are not this run's, except a redeem's end: the caller waits for it.
+    std::erase_if(events_, [](const Event& e) { return e.kind != EventKind::redeem_finished; });
     last_rx_ = now;
     next_ping_ = 0;
     started_at_ = now;
@@ -212,6 +239,7 @@ bool Session::start(Config config, Millis now) {
 }
 
 void Session::close() {
+    if (pending_redeem_) finish_redeem(RedeemOutcome::unknown, 0, "the connection was closed before an answer came");
     end_links();
     wipe_secret();
     step_ = Step::idle; // an ended (failed) session becomes idle too
@@ -237,6 +265,7 @@ void Session::fail(std::string reason) {
     wipe_secret();
     step_ = Step::failed;
     reason_ = reason;
+    if (pending_redeem_) finish_redeem(RedeemOutcome::unknown, 0, "the connection ended before an answer came");
     Event e;
     e.kind = EventKind::failed;
     e.text = std::move(reason);
@@ -403,6 +432,9 @@ void Session::check_timers(Millis now) {
         if (waited >= kLoginTimeoutMs) fail("the card game server did not answer the login in time");
         return;
     case Step::logged_in:
+        if (pending_redeem_ && now - pending_redeem_->since >= kRedeemTimeoutMs) {
+            finish_redeem(RedeemOutcome::unknown, 0, "no answer came in time");
+        }
         if (now - last_rx_ >= kSilenceTimeoutMs) {
             fail("the card game server went silent");
             return;
@@ -421,11 +453,11 @@ void Session::check_timers(Millis now) {
 
 // --- Session: sending ---
 
-bool Session::send_payload(std::span<const std::byte> object, bool routed) {
+bool Session::send_payload(std::span<const std::byte> object, std::optional<msg::Routing> routing) {
     std::vector<std::byte> routed_bytes;
     std::span<const std::byte> payload = object;
-    if (routed) {
-        routed_bytes = msg::add_routing(msg::Routing{}, object);
+    if (routing) {
+        routed_bytes = msg::add_routing(*routing, object);
         payload = routed_bytes;
     }
     std::optional<std::vector<std::byte>> frame = wire::encode_frame(payload);
@@ -459,7 +491,7 @@ bool Session::send_gateway_request() {
         fail("the gateway request could not be encoded (a field is too long)");
         return false;
     }
-    const bool ok = send_payload(*object, false); // the gateway request carries no routing prefix (0x101751b0)
+    const bool ok = send_payload(*object, std::nullopt); // the gateway request carries no routing prefix (0x101751b0)
     wipe(*object);
     return ok;
 }
@@ -497,7 +529,7 @@ bool Session::send_login() {
         fail("the login request could not be encoded (a field is too long)");
         return false;
     }
-    const bool ok = send_payload(*object, true);
+    const bool ok = send_payload(*object, msg::Routing{});
     wipe(*object);
     wipe_secret();
     return ok;
@@ -509,7 +541,7 @@ bool Session::send_update() {
         fail("the sync answer could not be encoded");
         return false;
     }
-    return send_payload(*object, true);
+    return send_payload(*object, msg::Routing{});
 }
 
 bool Session::send_ping() {
@@ -518,7 +550,7 @@ bool Session::send_ping() {
         fail("the ping could not be encoded");
         return false;
     }
-    if (!send_payload(*object, true)) return false;
+    if (!send_payload(*object, msg::Routing{})) return false;
     ++pings_sent_;
     return true;
 }
@@ -554,8 +586,77 @@ OpenResult Session::open(std::span<const InstanceId> instances) {
     request.instances.assign(instances.begin(), instances.end());
     std::optional<std::vector<std::byte>> object = msg::encode(request);
     if (!object) return OpenResult::send_failed;
-    if (!send_payload(*object, true)) return OpenResult::send_failed;
+    if (!send_payload(*object, msg::Routing{})) return OpenResult::send_failed;
     return OpenResult::sent;
+}
+
+RedeemStart Session::redeem(std::int32_t archetype, bool tradable_copy) {
+    if (!active() || step_ != Step::logged_in || !synced_) return RedeemStart::not_ready;
+    if (pending_redeem_) return RedeemStart::busy;
+    if (archetype <= 0) return RedeemStart::bad_archetype;
+    if (redeem_held(archetype)) return RedeemStart::held;
+    const auto held = collection_.archetypes().find(archetype);
+    if (held == collection_.archetypes().end()) return RedeemStart::not_held;
+    bool has_kind = false;
+    for (const auto& [key, tradable] : held->second) {
+        if (tradable == tradable_copy) {
+            has_kind = true;
+            break;
+        }
+    }
+    if (!has_kind) return RedeemStart::not_held;
+    msg::RedeemItemGrant request;
+    request.account_id = account_id_;
+    request.item_grant_archetype_id = archetype;
+    request.tradable_state = tradable_copy ? msg::kTradableStateTradable : msg::kTradableStateNonTradable;
+    std::optional<std::vector<std::byte>> object = msg::encode(request);
+    if (!object) return RedeemStart::send_failed;
+    msg::Routing routing;
+    routing.service = msg::kRoutingECommService;
+    if (!send_payload(*object, routing)) return RedeemStart::send_failed;
+    pending_redeem_ = PendingRedeem{archetype, now_};
+    return RedeemStart::sent;
+}
+
+bool Session::redeem_held(std::int32_t archetype) const { return redeem_hold_left(archetype).has_value(); }
+
+std::optional<Millis> Session::redeem_hold_left(std::int32_t archetype) const {
+    const auto it = redeem_holds_.find(archetype);
+    if (it == redeem_holds_.end()) return std::nullopt;
+    const Millis passed = now_ - it->second;
+    if (passed >= kRedeemHoldMs) return std::nullopt;
+    return kRedeemHoldMs - std::max<Millis>(passed, 0);
+}
+
+std::optional<std::int32_t> Session::redeem_pending() const {
+    if (!pending_redeem_) return std::nullopt;
+    return pending_redeem_->archetype;
+}
+
+void Session::stray_redeem(const msg::RedeemItemGrant& answer) {
+    Event e;
+    e.kind = EventKind::redeem_stray;
+    e.archetype = answer.item_grant_archetype_id;
+    e.granted = answer.response;
+    e.code = answer.error_code;
+    push_event(std::move(e));
+}
+
+void Session::finish_redeem(RedeemOutcome outcome, std::int32_t code, std::string why) {
+    if (!pending_redeem_) return;
+    Event e;
+    e.kind = EventKind::redeem_finished;
+    e.archetype = pending_redeem_->archetype;
+    e.redeem = outcome;
+    e.code = code;
+    e.text = std::move(why);
+    if (outcome == RedeemOutcome::unknown) {
+        // Expired holds go first, so the map holds only the cards still held.
+        std::erase_if(redeem_holds_, [this](const auto& h) { return now_ - h.second >= kRedeemHoldMs; });
+        redeem_holds_[e.archetype] = now_; // ends by time only, whatever connection comes next
+    }
+    pending_redeem_.reset();
+    events_.push_back(std::move(e)); // always queued: the caller waits for it
 }
 
 // --- Session: receiving ---
@@ -663,6 +764,12 @@ void Session::handle_server_frame(std::span<const std::byte> payload, Millis now
     case msg::kClassSyncRemoveInstances:
         if (logged_in) {
             on_remove_instances(payload);
+            return;
+        }
+        break;
+    case msg::kClassRedeemItemGrant:
+        if (logged_in) {
+            on_redeem_answer(payload);
             return;
         }
         break;
@@ -838,6 +945,32 @@ void Session::on_remove_instances(std::span<const std::byte> payload) {
         e.instances.push_back(OwnedInstance{id, *tradable});
     }
     if (!e.instances.empty()) push_event(std::move(e));
+}
+
+void Session::on_redeem_answer(std::span<const std::byte> payload) {
+    msg::Result<msg::RedeemItemGrant> answer = msg::decode_redeem_item_grant(payload);
+    if (!pending_redeem_) {
+        // Nobody waits for it (a late answer after a timeout, or one never asked for): it is never credited.
+        skip(msg::kClassRedeemItemGrant);
+        if (answer) stray_redeem(*answer.value);
+        return;
+    }
+    if (!answer) {
+        // The frame itself was whole, so the session goes on; only this request's outcome is not known.
+        finish_redeem(RedeemOutcome::unknown, 0, with_detail("the answer could not be read", answer.error));
+        return;
+    }
+    const msg::RedeemItemGrant& a = *answer.value;
+    if (a.item_grant_archetype_id != pending_redeem_->archetype) {
+        skip(msg::kClassRedeemItemGrant); // not the answer to our request: keep waiting
+        stray_redeem(a);
+        return;
+    }
+    if (a.response) {
+        finish_redeem(RedeemOutcome::granted, a.error_code, {});
+    } else {
+        finish_redeem(RedeemOutcome::refused, a.error_code, {});
+    }
 }
 
 } // namespace lon::session

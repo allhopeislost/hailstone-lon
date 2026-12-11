@@ -46,6 +46,8 @@ inline constexpr std::int32_t kClassSyncBulkFulfillment = 313;    // 0x101af1b0
 inline constexpr std::int32_t kClassLoginPassword = 410;          // 0x1015ccc0
 inline constexpr std::int32_t kClassLoginSessionId = 411;         // 0x1015d7b0
 inline constexpr std::int32_t kClassGatewayConnectionServer = 414; // 0x10117550
+inline constexpr std::int32_t kClassRedeemItemGrant = 441;        // 0x100b5530
+inline constexpr std::int32_t kClassPropertySet = 23;             // 0x101925a0
 
 // --- Newest versions checked (vtable slot 8 of each class: what the game writes) ---
 inline constexpr std::int32_t kMinVersion = 1;
@@ -62,6 +64,8 @@ inline constexpr std::int32_t kVersionSyncBulkFulfillment = 1;  // 0x101af200
 inline constexpr std::int32_t kVersionLoginPassword = 7;        // 0x1015cd10
 inline constexpr std::int32_t kVersionLoginSessionId = 7;       // 0x1015d800
 inline constexpr std::int32_t kVersionGatewayConnectionServer = 1; // 0x101175a0
+inline constexpr std::int32_t kVersionRedeemItemGrant = 3;      // 0x100b5580
+inline constexpr std::int32_t kVersionPropertySet = 1;          // 0x101925f0
 
 // --- Header levels ---
 // Login, gateway and synchronization commands: the class, its family (LoginCommand 0x10157000, GatewayCommand
@@ -69,6 +73,11 @@ inline constexpr std::int32_t kVersionGatewayConnectionServer = 1; // 0x101175a0
 // does not call its base's reader (0x10171bc0).
 inline constexpr std::size_t kCommandHeaderLevels = 3;
 inline constexpr std::size_t kPingHeaderLevels = 1;
+// The store's commands (ECommCommand): the class, then ECommCommand's own level (reader 0x100b4930, writer
+// 0x100b4970), which carries the account ID right after its header. It does not call NetworkCommand's reader.
+inline constexpr std::size_t kECommHeaderLevels = 2;
+// A property set (class 23): one header (its reader 0x10192b90, writer 0x10191e30), a count, then the pairs.
+inline constexpr std::size_t kPropertySetHeaderLevels = 1;
 
 // --- Routing prefix (send 0x10173dc0) ---
 // Every message the client sends on the main server connection starts with three big-endian 32-bit values that the
@@ -79,6 +88,8 @@ inline constexpr std::size_t kPingHeaderLevels = 1;
 // The gateway request is sent without it (0x101751b0), and nothing the client receives carries it (0x101740e0).
 inline constexpr std::size_t kRoutingBytes = 12;
 inline constexpr std::uint32_t kRoutingDefaultService = 1'000'000'000;
+// The store's commands give 1000000004 (ECommCommand's slot 21, 0x100b47c0), with 0 and 0 after it.
+inline constexpr std::uint32_t kRoutingECommService = 1'000'000'004;
 
 struct Routing {
     std::uint32_t service = kRoutingDefaultService;
@@ -281,6 +292,59 @@ struct SyncBulkFulfillment {
     bool operator==(const SyncBulkFulfillment&) const = default;
 };
 
+// --- Redeeming a loot card: ECommCommand_RedeemItemGrant (441, v3, two headers; reader 0x100b5a90, writer 0x100b5b80,
+// text dump 0x100b5830 names the fields, constructor 0x100b5490) ---
+// The same class goes both ways: the client sends it (0x1049b2c0, the confirm dialog's send) on the main connection
+// with the routing prefix (kRoutingECommService, 0, 0), and the server's answer comes back as this class; its receive
+// slot (15, 0x100b56c0) passes `response` and `error_code` on (client event 0xa3) to the confirm dialog, which closes
+// on response == 1 and otherwise shows error_code as a message (0x1049a9c0).
+// This layout is checked against the game's library only, NOT yet against a live server (README.md "Redeeming a
+// loot card").
+//
+// After the two headers: the account ID (ECommCommand's field, filled from the logged-in account, 0x100b46b0), then
+// the fields below. `properties` is a nullable object: a compact 0 and a property set (class 23: header, count,
+// key/value pairs), or a compact 1 for none (reader 0x1000dd90: any value but 0 means none). The constructor always
+// makes an empty set, and the confirm dialog adds values only for a shipping address (physical items) or a quantity
+// (one "choose" card), neither of which this plugin sends; so the request carries a present, empty set. An answer
+// with entries in its set is refused (their value objects are not read here).
+//
+// tradable_state (from version 3; the constructor sets -1) is the flag of the collection stack the player clicked
+// (sprite +0x6b, read by 0x103ab7a0, set by 0x103ab7b0 from 0x103c72d0): the collection (WACMCollectionController
+// vf13 0x103c9590) shows an archetype that can be traded as two stacks, the tradable copies with the flag 1 and the
+// non-tradable ones with 0 (0x10035450 says which archetypes split: all but product types 6 and 8; loot cards are 7).
+// The detail dialog keeps it at +0x54 and the confirm dialog copies it into the command (0x103a68a0, 0x100b56b0).
+inline constexpr std::int32_t kTradableStateUnset = -1;      // the constructor's value; the game never sends it
+inline constexpr std::int32_t kTradableStateNonTradable = 0;
+inline constexpr std::int32_t kTradableStateTradable = 1;
+inline constexpr std::int32_t kRedeemGateAlternate = 2;       // 0x100b5a90
+inline constexpr std::int32_t kRedeemGateTradableState = 3;
+// Property-set entries an answer may carry: only an empty set is read.
+inline constexpr std::int32_t kMaxRedeemProperties = 0;
+
+// The answer's error codes the game turns into messages (message IDs, 0x1046c940); lon_redeem.h words them.
+inline constexpr std::int32_t kRedeemErrorUnknown = 0x66;
+inline constexpr std::int32_t kRedeemErrorNotOwned = 0x67;
+inline constexpr std::int32_t kRedeemErrorRequirements = 0x68;
+inline constexpr std::int32_t kRedeemErrorInvalidData = 0x69;
+inline constexpr std::int32_t kRedeemErrorTooManyUnclaimed = 0x74;
+inline constexpr std::int32_t kRedeemErrorTimeout = 0x76;
+inline constexpr std::int32_t kRedeemErrorNoChoice = 0x78;
+inline constexpr std::int32_t kRedeemErrorNotAvailableYet = 0x7a;
+inline constexpr std::int32_t kRedeemErrorBlocked = 0x98;
+
+struct RedeemItemGrant {
+    std::int32_t version = kVersionRedeemItemGrant;
+    std::int32_t account_id = 0;                          // ECommCommand's level
+    std::int32_t item_grant_archetype_id = 0;             // [1] the loot card
+    bool has_properties = true;                           // [1] a present (empty) property set
+    bool response = false;                                // [1] the client sends false; true in a success answer
+    std::int32_t error_code = 0;                          // [1]
+    bool is_conversion = false;                           // [1] the dialogs send false
+    std::int32_t alternate_item_grant_archetype_id = 0;   // [2] the chosen item of a "choose" card; 0 otherwise
+    std::int32_t tradable_state = kTradableStateUnset;    // [3]
+    bool operator==(const RedeemItemGrant&) const = default;
+};
+
 // --- Codecs ---
 // encode() writes the message at its `version` (only the fields that version has) and gives nothing for a version
 // outside kMinVersion..newest, a string longer than wire::kMaxStringLength or a list longer than its cap. decode_*()
@@ -298,6 +362,7 @@ std::optional<std::vector<std::byte>> encode(const SyncSendInstances& m);
 std::optional<std::vector<std::byte>> encode(const SyncStartDelivery& m);
 std::optional<std::vector<std::byte>> encode(const SyncRemoveInstances& m);
 std::optional<std::vector<std::byte>> encode(const SyncBulkFulfillment& m);
+std::optional<std::vector<std::byte>> encode(const RedeemItemGrant& m);
 
 Result<GatewayConnectionServer> decode_gateway_connection_server(std::span<const std::byte> object);
 Result<LoginPassword> decode_login_password(std::span<const std::byte> object);
@@ -312,5 +377,6 @@ Result<SyncSendInstances> decode_sync_send_instances(std::span<const std::byte> 
 Result<SyncStartDelivery> decode_sync_start_delivery(std::span<const std::byte> object);
 Result<SyncRemoveInstances> decode_sync_remove_instances(std::span<const std::byte> object);
 Result<SyncBulkFulfillment> decode_sync_bulk_fulfillment(std::span<const std::byte> object);
+Result<RedeemItemGrant> decode_redeem_item_grant(std::span<const std::byte> object);
 
 } // namespace lon::msg

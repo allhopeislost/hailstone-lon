@@ -529,4 +529,76 @@ Result<SyncBulkFulfillment> decode_sync_bulk_fulfillment(std::span<const std::by
                                             });
 }
 
+// --- Redeeming a loot card ---
+
+namespace {
+
+// The nullable property set (writer 0x100b5b80: 1 for none, else 0 and the set's own writer 0x10191e30, which writes
+// its header and then the pairs' count through 0x10191700).
+constexpr std::int32_t kObjectPresent = 0;
+constexpr std::int32_t kObjectAbsent = 1;
+constexpr std::int32_t kNoPairs = 0;
+
+bool write_empty_properties(Writer& w, bool present) {
+    if (!present) {
+        w.compact(kObjectAbsent);
+        return true;
+    }
+    w.compact(kObjectPresent);
+    if (!w.headers({kClassPropertySet, kVersionPropertySet}, kPropertySetHeaderLevels)) return false;
+    w.compact(kNoPairs);
+    return true;
+}
+
+// Reads the nullable set; true when one was there. Only an empty set is accepted.
+bool read_empty_properties(Reader& r) {
+    if (r.compact() != kObjectPresent) return false; // (0x1000dd90: any other value is "none")
+    if (!r.ok()) return false;
+    const std::int32_t version = r.expect_headers(kClassPropertySet, kPropertySetHeaderLevels);
+    if (!r.ok()) return false;
+    if (version != kVersionPropertySet) {
+        r.fail("property set version " + number(version) + " unsupported");
+        return false;
+    }
+    const std::int32_t count = r.compact();
+    if (r.ok() && (count < 0 || count > kMaxRedeemProperties)) {
+        r.fail("property set with " + number(count) + " entries (only an empty one is read)");
+    }
+    return r.ok();
+}
+
+} // namespace
+
+std::optional<std::vector<std::byte>> encode(const RedeemItemGrant& m) {
+    return encode_with(kClassRedeemItemGrant, kECommHeaderLevels, m.version, kVersionRedeemItemGrant, [&](Writer& w) {
+        w.compact(m.account_id);
+        w.compact(m.item_grant_archetype_id);
+        if (!write_empty_properties(w, m.has_properties)) return false;
+        write_bool(w, m.response);
+        w.compact(m.error_code);
+        write_bool(w, m.is_conversion);
+        if (m.version >= kRedeemGateAlternate) w.compact(m.alternate_item_grant_archetype_id);
+        if (m.version >= kRedeemGateTradableState) w.compact(m.tradable_state);
+        return true;
+    });
+}
+
+Result<RedeemItemGrant> decode_redeem_item_grant(std::span<const std::byte> object) {
+    return decode_with<RedeemItemGrant>(object, kClassRedeemItemGrant, kECommHeaderLevels, kVersionRedeemItemGrant,
+                                        [](Reader& r, RedeemItemGrant& m) {
+                                            m.account_id = r.compact();
+                                            m.item_grant_archetype_id = r.compact();
+                                            m.has_properties = read_empty_properties(r);
+                                            m.response = read_bool(r);
+                                            m.error_code = r.compact();
+                                            m.is_conversion = read_bool(r);
+                                            if (m.version >= kRedeemGateAlternate) {
+                                                m.alternate_item_grant_archetype_id = r.compact();
+                                            }
+                                            if (m.version >= kRedeemGateTradableState) {
+                                                m.tradable_state = r.compact();
+                                            }
+                                        });
+}
+
 } // namespace lon::msg

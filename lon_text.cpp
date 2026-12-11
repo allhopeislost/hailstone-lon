@@ -6,6 +6,8 @@
 #include <map>
 #include <utility>
 
+#include "lon_redeem.h"
+
 namespace lon::text {
 
 namespace {
@@ -212,6 +214,13 @@ Command parse_command(std::string_view args) {
         c.value = std::string(rest); // (made printable and cut where it is used)
         return c;
     }
+    if (verb == "redeem") {
+        if (rest.empty()) return invalid("Usage: /lon redeem <name or number>, then /lon redeem confirm");
+        if (lowered(rest) == "confirm") return simple(Action::redeem_confirm);
+        Command c = simple(Action::redeem);
+        c.value = std::string(rest); // (made printable and cut where it is used)
+        return c;
+    }
     if (verb == "debug" && !rest.empty()) {
         auto [what, number] = split_word(rest);
         const bool digits = !number.empty() && number.size() <= kMaxArchetypeDigits &&
@@ -277,21 +286,24 @@ std::int32_t rarity_of(const cards::CardDb& db, std::int32_t archetype) {
     return 0;
 }
 
-bool is_loot(const cards::CardDb& db, std::int32_t archetype) {
-    return db.int_property(archetype, cards::kKeyLootGame).value_or(0) != 0;
-}
+bool is_loot(const cards::CardDb& db, std::int32_t archetype) { return redeem::is_loot_card(db, archetype); }
+
+bool is_redeemed(const cards::CardDb& db, std::int32_t archetype) { return redeem::is_redeemed(db, archetype); }
 
 std::string card_label(const cards::CardDb* db, std::int32_t archetype) {
     std::string out = card_name(db, archetype);
     bool foil = cards::has_foil_digit(archetype);
     bool loot = false;
+    bool redeemed = false;
     if (db) {
         foil = db->foil_info(archetype).foil;
         loot = is_loot(*db, archetype);
+        redeemed = is_redeemed(*db, archetype);
         const std::int32_t rarity = rarity_of(*db, archetype);
         if (rarity != 0) out += " (rarity " + std::to_string(rarity) + ")";
     }
     if (loot) out += " [loot]";
+    else if (redeemed) out += " [redeemed]";
     else if (foil) out += " [foil]";
     return out;
 }
@@ -452,6 +464,7 @@ std::vector<std::string> help_lines() {
         "have that text",
         "/lon card <name or number> - a card's type, numbers, keywords, rules text and flavor text",
         "/lon open <index> [count] - open that pack (count up to " + std::to_string(kMaxOpenPerCommand) + ")",
+        "/lon redeem <name or number> - redeem an EverQuest loot card you own; /lon redeem confirm sends it",
         "/lon set client_dir <path> - the Legends of Norrath folder, for card names (empty clears)",
         "/lon set transport auto|relay|tcp - how to reach the card service (auto: the relay when offered, else TCP)",
         "/lon close - end the connection",

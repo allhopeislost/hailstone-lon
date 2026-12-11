@@ -612,3 +612,130 @@ TEST_CASE("Lon messages: booleans read any non-zero value as true") {
     REQUIRE(r.value.has_value());
     CHECK(r.value->silent);
 }
+
+// --- Redeeming a loot card (441, two headers, the store's routing). Every ID below is made up. ---
+
+namespace {
+
+constexpr std::int32_t kMadeUpAccount = 12345;       // compact 49 03 03
+constexpr std::int32_t kMadeUpLootCard = 123456789;  // compact 65 d1 bc 75
+
+// The two headers (441 v3: compact 29 1b, 03), the account and the card, and a present empty property set
+// (0, then header 23 v1: 27 01 01, then the count 0).
+std::vector<std::byte> redeem_head(int version = 0x03) {
+    return concat(repeat(bytes({0x29, 0x1b, version}), 2),
+                  bytes({0x49, 0x03, 0x03, 0x65, 0xd1, 0xbc, 0x75, 0x00, 0x27, 0x01, 0x01, 0x00}));
+}
+
+RedeemItemGrant made_up_request() {
+    RedeemItemGrant m;
+    m.account_id = kMadeUpAccount;
+    m.item_grant_archetype_id = kMadeUpLootCard;
+    m.tradable_state = kTradableStateTradable;
+    return m;
+}
+
+} // namespace
+
+TEST_CASE("Lon messages: the redeem request, byte for byte") {
+    // response 0, error 0, is_conversion 0, alternate 0, tradable_state 1
+    const auto request = concat(redeem_head(), bytes({0x00, 0x00, 0x00, 0x00, 0x01}));
+    const RedeemItemGrant m = made_up_request();
+    check_vector(request, m, decode_redeem_item_grant);
+    check_every_truncation(request, decode_redeem_item_grant);
+    CHECK(m.version == kVersionRedeemItemGrant);
+    CHECK(m.has_properties);
+    CHECK_FALSE(m.response);
+    CHECK_FALSE(m.is_conversion);
+
+    // With the store's routing prefix, (1000000004, 0, 0) big-endian, and framed.
+    const auto routed = add_routing(Routing{kRoutingECommService, 0, 0}, request);
+    CHECK(routed == concat(bytes({0x3b, 0x9a, 0xca, 0x04, 0, 0, 0, 0, 0, 0, 0, 0}), request));
+    const auto frame = lon::wire::encode_frame(routed);
+    REQUIRE(frame.has_value());
+    CHECK(*frame == concat(bytes({0x00, 0x00, 0x00, 0x23}), routed)); // 12 + 23 bytes
+
+    // A non-tradable copy: tradable_state 0; the constructor's -1 is a compact 0x10.
+    RedeemItemGrant non_tradable = m;
+    non_tradable.tradable_state = kTradableStateNonTradable;
+    check_vector(concat(redeem_head(), bytes({0x00, 0x00, 0x00, 0x00, 0x00})), non_tradable, decode_redeem_item_grant);
+    RedeemItemGrant unset = m;
+    unset.tradable_state = kTradableStateUnset;
+    check_vector(concat(redeem_head(), bytes({0x00, 0x00, 0x00, 0x00, 0x10})), unset, decode_redeem_item_grant);
+}
+
+TEST_CASE("Lon messages: redeem answers") {
+    // Success: response 1, error 0.
+    const auto success = concat(redeem_head(), bytes({0x01, 0x00, 0x00, 0x00, 0x01}));
+    RedeemItemGrant granted = made_up_request();
+    granted.response = true;
+    check_vector(success, granted, decode_redeem_item_grant);
+
+    // Each error code the game names, response 0 (the codes as compact integers, written out).
+    const std::vector<std::pair<std::int32_t, std::vector<std::byte>>> codes = {
+        {kRedeemErrorUnknown, bytes({0x26, 0x06})},         {kRedeemErrorNotOwned, bytes({0x27, 0x06})},
+        {kRedeemErrorRequirements, bytes({0x28, 0x06})},    {kRedeemErrorInvalidData, bytes({0x29, 0x06})},
+        {kRedeemErrorTooManyUnclaimed, bytes({0x24, 0x07})}, {kRedeemErrorTimeout, bytes({0x26, 0x07})},
+        {kRedeemErrorNoChoice, bytes({0x28, 0x07})},        {kRedeemErrorNotAvailableYet, bytes({0x2a, 0x07})},
+        {kRedeemErrorBlocked, bytes({0x28, 0x09})},
+    };
+    for (const auto& [code, compact] : codes) {
+        INFO("error code " << code);
+        const auto answer =
+            concat(concat(concat(redeem_head(), bytes({0x00})), compact), bytes({0x00, 0x00, 0x01}));
+        RedeemItemGrant refused = made_up_request();
+        refused.error_code = code;
+        check_vector(answer, refused, decode_redeem_item_grant);
+    }
+
+    // No property set (a compact 1 where the set would be) is read too.
+    const auto without_set = concat(repeat(bytes({0x29, 0x1b, 0x03}), 2),
+                                    bytes({0x49, 0x03, 0x03, 0x65, 0xd1, 0xbc, 0x75, 0x01, 0x01, 0x00, 0x00, 0x00, 0x01}));
+    RedeemItemGrant no_set = granted;
+    no_set.has_properties = false;
+    check_vector(without_set, no_set, decode_redeem_item_grant);
+    check_every_truncation(without_set, decode_redeem_item_grant);
+
+    // Version 1 has neither the alternate card nor tradable_state.
+    const auto v1 = concat(redeem_head(0x01), bytes({0x01, 0x00, 0x00}));
+    const auto r1 = decode_redeem_item_grant(v1);
+    REQUIRE_MESSAGE(r1.value.has_value(), r1.error);
+    CHECK(r1.value->version == 1);
+    CHECK(r1.value->response);
+    CHECK(r1.value->tradable_state == kTradableStateUnset);
+
+    // An answer for another card decodes as such (the session keeps waiting for its own).
+    RedeemItemGrant other = granted;
+    other.item_grant_archetype_id = kMadeUpLootCard + 1;
+    check_round_trip(other, kClassRedeemItemGrant, decode_redeem_item_grant);
+}
+
+TEST_CASE("Lon messages: redeem answers that are refused") {
+    const auto success = concat(redeem_head(), bytes({0x01, 0x00, 0x00, 0x00, 0x01}));
+    // Truncated anywhere, or one byte too many.
+    check_every_truncation(success, decode_redeem_item_grant);
+    // A property set with an entry (its value objects are not read).
+    check_refused(concat(concat(repeat(bytes({0x29, 0x1b, 0x03}), 2),
+                                bytes({0x49, 0x03, 0x03, 0x65, 0xd1, 0xbc, 0x75, 0x00, 0x27, 0x01, 0x01, 0x01})),
+                         bytes({0x01, 0x00, 0x00, 0x00, 0x01})),
+                  decode_redeem_item_grant);
+    // A negative count, another class or another version where the set's header is.
+    check_refused(concat(concat(repeat(bytes({0x29, 0x1b, 0x03}), 2),
+                                bytes({0x49, 0x03, 0x03, 0x65, 0xd1, 0xbc, 0x75, 0x00, 0x27, 0x01, 0x01, 0x10})),
+                         bytes({0x01, 0x00, 0x00, 0x00, 0x01})),
+                  decode_redeem_item_grant);
+    check_refused(concat(concat(repeat(bytes({0x29, 0x1b, 0x03}), 2),
+                                bytes({0x49, 0x03, 0x03, 0x65, 0xd1, 0xbc, 0x75, 0x00, 0x28, 0x01, 0x01, 0x00})),
+                         bytes({0x01, 0x00, 0x00, 0x00, 0x01})),
+                  decode_redeem_item_grant);
+    check_refused(concat(concat(repeat(bytes({0x29, 0x1b, 0x03}), 2),
+                                bytes({0x49, 0x03, 0x03, 0x65, 0xd1, 0xbc, 0x75, 0x00, 0x27, 0x01, 0x02, 0x00})),
+                         bytes({0x01, 0x00, 0x00, 0x00, 0x01})),
+                  decode_redeem_item_grant);
+    // A version past the newest checked, three header levels (the sync family's), a ping's single one.
+    check_refused(concat(redeem_head(0x04), bytes({0x01, 0x00, 0x00, 0x00, 0x01})), decode_redeem_item_grant);
+    check_refused(concat(bytes({0x29, 0x1b, 0x03}), success), decode_redeem_item_grant);
+    check_refused(std::vector<std::byte>(success.begin() + 3, success.end()), decode_redeem_item_grant);
+    // A huge answer: a megabyte after the last field.
+    check_refused(concat(success, std::vector<std::byte>(1u << 20, std::byte{0})), decode_redeem_item_grant);
+}

@@ -73,6 +73,12 @@ struct FakeBehaviour {
     std::vector<InstanceId> pack_contents; // delivered for every product opened
     std::string pack_source = "Example Booster Pack";
     std::int32_t delivery_mod_id = 100;
+    // A redeem request (441) is answered with the request itself, its response and error code set as here; first an
+    // answer for another archetype when that is set; not at all when answer_redeem is false.
+    bool answer_redeem = true;
+    bool redeem_response = true;
+    std::int32_t redeem_error = 0;
+    std::optional<std::int32_t> redeem_other_archetype;
 };
 
 class FakeServer : public session::Transport {
@@ -110,6 +116,7 @@ public:
     std::optional<msg::LoginPassword> login_password;
     std::optional<msg::LoginSessionId> login_session_id;
     std::vector<msg::SyncBulkFulfillment> bulk_requests;
+    std::vector<msg::RedeemItemGrant> redeem_requests; // each came with the store's routing (else bad_routing)
     std::vector<std::int32_t> server_classes; // class IDs the main server received, in order
     std::size_t updates = 0;
     std::size_t pings = 0;

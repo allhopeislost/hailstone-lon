@@ -268,6 +268,21 @@ TEST_CASE("carddetail: a huge or repeated trait and slot list gives a bounded li
     const CardDetail once = card_detail(db, kSword);
     CHECK(once.type_line == "Unit, Orc");
     CHECK(once.slot == "Chest");
+
+    // kMaxTraits names whether or not the card has a type (the type does not take a trait's place).
+    auto names_in = [](const std::string& line) {
+        std::size_t n = line.empty() ? 0 : 1;
+        for (std::size_t at = line.find(", "); at != std::string::npos; at = line.find(", ", at + 1)) ++n;
+        return n;
+    };
+    CHECK(names_in(d.type_line) == kMaxTraits + 1); // the type and kMaxTraits traits
+    cards::CardRecord untyped = record(kQuest, "No type", 0);
+    untyped.properties[kKeyTraits] = traits;
+    db.add(untyped);
+    const CardDetail no_type = card_detail(db, kQuest);
+    CHECK(no_type.type.empty());
+    CHECK(names_in(no_type.type_line) == kMaxTraits);
+    CHECK(no_type.type_line.rfind("Orc, Gnoll, Dwarf", 0) == 0);
 }
 
 TEST_CASE("carddetail: /lon card's match and the raw properties") {

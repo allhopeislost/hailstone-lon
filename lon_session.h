@@ -29,6 +29,11 @@
 //      ID; RemoveInstances removes instances (0x101b3c50). Neither is answered.
 //   6. open() sends SynchronizationCommand_ProcessBulkFulfillment; the result comes back as RemoveInstances plus a
 //      delivery.
+//   7. redeem() sends ECommCommand_RedeemItemGrant for one loot card (lon_messages.h) and waits for the same class
+//      back, one request at a time. The answer only says whether it worked: the game changes nothing in the
+//      collection itself (0x1049a9c0 only closes its dialog), so neither does this session; whatever the server
+//      changes arrives as sync messages (5.). No answer within kRedeemTimeoutMs, or a connection that ends first,
+//      ends the wait with an unknown outcome; nothing is sent again by itself.
 //
 // Secrets: the password or session ID is never logged, never put into a failure reason, and is overwritten in the
 // session's memory as soon as the login request has been handed to the transport.
@@ -87,6 +92,14 @@ inline constexpr Millis kLoginTimeoutMs = 30'000;
 // After the login: no byte from the server for this long ends the session. The game only warns after 60 s without a
 // server ping (0x1006adc0); twice that, counting any traffic, is our conservative rule.
 inline constexpr Millis kSilenceTimeoutMs = 120'000;
+// From sending a redeem request to its answer (our bound; the game's dialog waits without a limit).
+inline constexpr Millis kRedeemTimeoutMs = 60'000;
+// After a request for a card ends with an unknown outcome, no new request for that card goes out for this long (our
+// rule). The answer carries no request number, only the card, so a late answer to the old request could not be told
+// from the answer to a new one. The hold ends by time only: it survives close() and start(), since nothing confirms
+// that a late answer cannot reach a later connection (a server may route answers by account, and behind a relay the
+// plugin cannot see whether the upstream connection ended). The caller's clock must be the same monotonic one.
+inline constexpr Millis kRedeemHoldMs = 300'000;
 
 // --- Work per pulse (our bounds) ---
 inline constexpr std::size_t kMaxFramesPerPulse = 64;
@@ -239,18 +252,37 @@ struct TraceEntry {
     bool operator==(const TraceEntry&) const = default;
 };
 
-enum class EventKind { logged_in, sync_finished, delivery, instances_removed, failed };
+// redeem_stray: a redeem answer with no request of ours waiting for it, or for another card (a late answer after a
+// timeout, or one nobody asked for); archetype, code and `granted` (its response) say what it claimed. It changes
+// nothing; it is there to be logged.
+enum class EventKind { logged_in, sync_finished, delivery, instances_removed, redeem_finished, redeem_stray, failed };
+
+// How a redeem request ended. granted: the answer's response was true. refused: it was false, `code` the error
+// code. unknown: no usable answer (timeout, the connection ended, an answer that could not be read); the card may
+// or may not have been used up.
+enum class RedeemOutcome { granted, refused, unknown };
+const char* to_string(RedeemOutcome outcome);
 
 struct Event {
     EventKind kind = EventKind::failed;
-    std::string text;                     // delivery: the transaction source; failed: the reason
+    std::string text;                     // delivery: the transaction source; failed: the reason; redeem unknown: why
     std::vector<OwnedInstance> instances; // delivery: the instances listed; removed: the ones that were held
     std::int32_t delivery_id = 0;
     bool silent = false;                  // delivery: the server's "silent" flag
+    // redeem_finished
+    std::int32_t archetype = 0;
+    RedeemOutcome redeem = RedeemOutcome::unknown;
+    std::int32_t code = 0;                // refused: the answer's error code
+    bool granted = false;                 // redeem_stray: the answer's response
 };
 
 enum class OpenResult { sent, not_ready, empty, too_many, duplicate, not_held, send_failed };
 const char* to_string(OpenResult result);
+
+// not_held: the collection holds no copy of that archetype of the kind asked for (tradable or not).
+// held: an earlier request for this card ended with an unknown outcome less than kRedeemHoldMs ago.
+enum class RedeemStart { sent, not_ready, busy, bad_archetype, not_held, held, send_failed };
+const char* to_string(RedeemStart result);
 
 class Session {
 public:
@@ -261,7 +293,7 @@ public:
 
     // Starts a new session (idle or ended ones only); false when one is running or the config is unusable (the
     // session then fails with the reason). The secret is moved in and wiped once sent. Events still queued from an
-    // earlier run are dropped.
+    // earlier run are dropped, except the end of a redeem request (redeem_finished), which the caller must see.
     bool start(Config config, Millis now);
     // Reads what arrived, advances, sends what is due. Never blocks; bounded work per call.
     void pulse(Millis now);
@@ -274,6 +306,16 @@ public:
     const Collection& collection() const { return collection_; }
     std::optional<Event> next_event();
     OpenResult open(std::span<const InstanceId> instances);
+    // Asks the server to redeem one copy of the loot card `archetype`: a tradable copy or a non-tradable one (the
+    // request's tradable_state, lon_messages.h). Which cards may be redeemed is the caller's rule (lon_redeem.h).
+    // One request at a time: its end comes as a redeem_finished event, always exactly once per request sent.
+    RedeemStart redeem(std::int32_t archetype, bool tradable_copy);
+    // The archetype of the request waiting for its answer.
+    std::optional<std::int32_t> redeem_pending() const;
+    // Whether `archetype` is held after an unknown outcome (see kRedeemHoldMs), as of the last start() or pulse();
+    // redeem_hold_left gives how long it still is (empty when not held).
+    bool redeem_held(std::int32_t archetype) const;
+    std::optional<Millis> redeem_hold_left(std::int32_t archetype) const;
 
     // Messages skipped by their frame (classes this session does not handle, or known ones out of place).
     std::uint64_t skipped_count() const { return skipped_count_; }
@@ -307,7 +349,8 @@ private:
     void read_and_handle(Millis now);
     void check_timers(Millis now);
 
-    bool send_payload(std::span<const std::byte> object, bool routed);
+    // Without a routing prefix when `routing` is empty (the gateway request).
+    bool send_payload(std::span<const std::byte> object, std::optional<msg::Routing> routing);
     bool send_gateway_request();
     bool send_login();
     bool send_update();
@@ -323,6 +366,9 @@ private:
     void on_sync_complete(std::span<const std::byte> payload);
     void on_start_delivery(std::span<const std::byte> payload);
     void on_remove_instances(std::span<const std::byte> payload);
+    void on_redeem_answer(std::span<const std::byte> payload);
+    // Ends the waiting request with this outcome (queued directly, past kMaxPendingEvents: one per request).
+    void finish_redeem(RedeemOutcome outcome, std::int32_t code, std::string why);
     // Adds a list to the online collection; false (and the session failed) when the collection is full.
     bool add_instances(std::span<const InstanceId> tradable_list, std::span<const InstanceId> non_tradable_list,
                        std::vector<OwnedInstance>* listed);
@@ -348,6 +394,13 @@ private:
     std::int32_t archetypes_total_ = 0;
     std::optional<std::int32_t> pending_delivery_id_;
     std::int32_t pending_delivery_mod_id_ = 0;
+    struct PendingRedeem {
+        std::int32_t archetype = 0;
+        Millis since = 0;
+    };
+    std::optional<PendingRedeem> pending_redeem_;
+    std::map<std::int32_t, Millis> redeem_holds_; // card -> when its unknown outcome came; kept across start()
+    void stray_redeem(const msg::RedeemItemGrant& answer);
 
     std::deque<Event> events_;
     std::uint64_t skipped_count_ = 0;

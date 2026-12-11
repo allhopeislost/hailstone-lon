@@ -32,8 +32,10 @@ std::optional<Tab> tab_from(std::string_view text);
 
 // --- The window's actions (ui/modern/lon.lua calls act(<name>, ...) with these names) ---
 // filter: a = the filter's key (filter_key_from), b = its value; clear: every filter back to All (the sort stays).
-enum class Action { open, again, connect, close, tab, filter, clear };
-const char* to_string(Action action); // "open", "again", "connect", "close", "tab", "filter", "clear"
+// redeem: a = the loot card's archetype, b = true for a tradable copy (DetailView redeem_tradable); the window sends it
+// only after the player confirmed, and the plugin checks everything again.
+enum class Action { open, again, connect, close, tab, filter, clear, redeem };
+const char* to_string(Action action); // "open", "again", "connect", "close", "tab", "filter", "clear", "redeem"
 std::optional<Action> action_from(std::string_view text);
 
 // --- Rarity ---
@@ -104,6 +106,7 @@ struct Card {
     Border border = Border::other;
     bool foil = false;
     bool loot = false;
+    bool redeemed = false; // a loot card's redeemed twin (lon_redeem.h): tagged Redeemed, not loot
     bool product = false; // a pack or deck inside the delivery (a deck that holds packs): its own picture
     Picture picture;
     bool operator==(const Card&) const = default;
@@ -118,11 +121,13 @@ struct Summary {
     std::size_t other = 0; // another rarity (Promo, Fixed, Raid, the EQ ones, unnamed) or none
     std::size_t foil = 0;
     std::size_t loot = 0;
+    std::size_t redeemed = 0;
     std::size_t products = 0;
     bool operator==(const Summary&) const = default;
 };
 Summary summarize(const Delivery& delivery, const cards::CardDb* db);
-// "1 ultra rare, 1 rare, 3 uncommon, 1 foil, 1 loot"; "15 common" when none of those; "" for an empty delivery.
+// "1 ultra rare, 1 rare, 3 uncommon, 1 foil, 1 loot, 1 redeemed"; "15 common" when none of those; "" for an empty
+// delivery.
 std::string summary_text(const Summary& summary);
 
 // --- Status line ---
@@ -152,6 +157,7 @@ Status status(const StatusFacts& facts);
 // The owned archetypes as entries (built once per change of the collection or the card data), a filtered and sorted
 // order of them (once per change of the entries, the filter or the sort), and windows of that order as cells (only
 // the ones the grid shows, at most kMaxWindowCells a call). Nothing here runs per frame.
+// loot: the loot cards and their redeemed twins; cards: neither of those, nor products.
 enum class KindFilter { all, cards, loot, products };
 // other: the EQ rarities, the ones without a name, and products.
 enum class RarityFilter { all, common, uncommon, rare, ultra_rare, promo, fixed, raid, other };
@@ -206,6 +212,7 @@ struct CollectionEntry {
     Border border = Border::other;
     bool foil = false;
     bool loot = false;
+    bool redeemed = false;
     bool product = false;
     std::string type;        // type_label
     std::size_t count = 0;
@@ -249,6 +256,7 @@ struct Cell {
     Border border = Border::other;
     bool foil = false;
     bool loot = false;
+    bool redeemed = false;
     bool product = false;
     Picture picture;
     bool operator==(const Cell&) const = default;
@@ -342,13 +350,25 @@ struct DetailView {
     std::string rarity;         // rarity_label, or the product's kind ("Pack")
     bool foil = false;
     bool loot = false;
+    bool redeemed = false;      // a loot card's redeemed twin
     bool product = false;
     std::string owned;          // "You have 3 (1 not tradable)", "You have none", "" when not known
     Picture picture;
+    // A loot card or its twin: the game its item is for ("EverQuest", "EverQuest II"; lon_redeem.h game_label).
+    std::string game;
+    // Redeem (lon_redeem.h): offered for an EverQuest loot card the player owns. Then `redeem_confirm` holds the
+    // confirmation's lines and `redeem_tradable` the copy it uses. Otherwise, for a loot card, `redeem_note` says why
+    // not ("" for other cards).
+    bool can_redeem = false;
+    bool redeem_tradable = false;
+    std::vector<std::string> redeem_confirm;
+    std::string redeem_note;
     bool operator==(const DetailView&) const = default;
 };
+// `hold_left`: the card is held after a redeem with an unknown outcome (lon_session.h kRedeemHoldMs), for this much
+// longer; Redeem is then not offered and the note says why and for how long.
 DetailView detail_view(const cards::CardDb* db, std::int32_t archetype, const Owned& owned,
-                       const PictureFor& pictures);
+                       const PictureFor& pictures, std::optional<session::Millis> hold_left = std::nullopt);
 
 // The card the window's detail(list, index, expected) asks for: the list's card at `index` (0-based), or none when
 // the index is outside the list or when `expected` (not 0: the card the window clicked or shows) is not the card
@@ -378,7 +398,7 @@ std::vector<std::string> card_lines(const DetailView& d, std::size_t others, std
 // replaces the old.
 // An open whose delivery has not come in kOpenNoticeLifetimeMs is given up: its notice goes, and the next delivery
 // is no longer taken to be that open's (open_wait_over).
-enum class NoticeKind { report, connecting, opening };
+enum class NoticeKind { report, connecting, opening, redeeming };
 inline constexpr session::Millis kNoticeLifetimeMs = 10'000;
 inline constexpr session::Millis kOpenNoticeLifetimeMs = 30'000;
 // Whether an open sent at `since` has waited out kOpenNoticeLifetimeMs.
@@ -390,7 +410,10 @@ struct Notice {
     session::Millis since = 0; // when it was given
 };
 // The text to show now; "" for none. `open_pending`: an open was sent and its delivery has not come yet.
-std::string current_notice(const Notice& notice, session::Phase phase, session::Millis now, bool open_pending);
+// `redeem_pending`: a redeem request waits for its answer (the session ends that wait itself, kRedeemTimeoutMs); a
+// "Redeeming..." notice stays that long.
+std::string current_notice(const Notice& notice, session::Phase phase, session::Millis now, bool open_pending,
+                           bool redeem_pending = false);
 
 // --- The whole view ---
 inline constexpr std::size_t kMaxNoticeBytes = 400;
@@ -400,6 +423,7 @@ struct Inputs {
     std::uint64_t tab_serial = 0;  // moves when the plugin chose the tab (a delivery came)
     std::uint64_t open_serial = 0; // moves on every /lon that asks for the window
     std::string notice;            // the last refusal or report of an action
+    bool redeem_pending = false;   // a redeem request waits for its answer: the Redeem button is off
     StatusFacts status;
     std::span<const text::ProductEntry> products; // empty without card data or before the collection
     const Delivery* delivery = nullptr;           // the newest, if any
@@ -427,6 +451,7 @@ struct View {
     std::uint64_t open_serial = 0;
     Status status;
     std::string notice;
+    bool redeem_pending = false;
     std::vector<PackRow> packs;
     std::size_t pack_total = 0; // instances
     bool has_delivery = false;

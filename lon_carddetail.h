@@ -48,8 +48,9 @@
 // 0x1025d680, property 73). Only the short names a player sees are used.
 //
 // UNCONFIRMED (not shown in the window; /lon debug card shows the raw values): 71234 (a second class, by a third
-// party's notes), 71169 (the artist, by name from a table in the game's library), 1220/1221 (the loot card's game and
-// item), and the 27 keywords without a name (on 143 cards; the game shows none of them either).
+// party's notes), 71169 (the artist, by name from a table in the game's library), 1221 (the loot card's item: a
+// catalogue number the server maps), and the 27 keywords without a name (on 143 cards; the game shows none of them
+// either). The loot card's game (1220) is lon_redeem.h's.
 
 #include <cstddef>
 #include <cstdint>

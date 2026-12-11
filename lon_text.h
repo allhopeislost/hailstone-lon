@@ -22,7 +22,12 @@ namespace lon::text {
 // `collection`: "/lon collection [text]", `value` the text to look for (may be empty).
 // `card`: "/lon card <name or number>", `value` what was typed (not empty). `debug_card`: "/lon debug card <number>",
 // `value` the number's digits (at most kMaxArchetypeDigits).
-enum class Action { window, status, packs, collection, card, open, set, help, close, debug, debug_card, invalid };
+// `redeem`: "/lon redeem <name or number>", `value` what was typed (not empty); it only asks for the confirmation.
+// `redeem_confirm`: "/lon redeem confirm" (any letter case), which sends it.
+enum class Action {
+    window, status, packs, collection, card, open, redeem, redeem_confirm, set, help, close, debug, debug_card,
+    invalid,
+};
 
 struct Command {
     Action action = Action::invalid;
@@ -87,14 +92,16 @@ std::string printable(std::string_view text, std::size_t max_bytes = kMaxShownTe
 // The card's name, or "archetype N" without card data or a record. A foil printing without a record of its own takes
 // its base card's name.
 std::string card_name(const cards::CardDb* db, std::int32_t archetype);
-// The name with its rarity number and markers: "[foil]" for a foil printing, "[loot]" for a loot card (a card with
-// property 1220, which the picture rule reads only for loot cards, lon_carddata.h).
+// The name with its rarity number and markers: "[foil]" for a foil printing, "[loot]" for a loot card, "[redeemed]"
+// for a loot card's redeemed twin (lon_redeem.h).
 std::string card_label(const cards::CardDb* db, std::int32_t archetype);
 // The card's rarity (property 76, an archetype number), a foil printing without a record taking its base card's; 0
 // when there is none.
 std::int32_t rarity_of(const cards::CardDb& db, std::int32_t archetype);
-// A loot card: one with property 1220 (lon_carddata.h).
+// A loot card that can be redeemed: product type 7 (lon_redeem.h). Its redeemed twin (product type 8) is not.
 bool is_loot(const cards::CardDb& db, std::int32_t archetype);
+// A loot card's redeemed twin: product type 8 (lon_redeem.h).
+bool is_redeemed(const cards::CardDb& db, std::int32_t archetype);
 // "pack", "deck", "pass", "product", or "card" for none.
 const char* kind_name(cards::ProductType kind);
 

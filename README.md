@@ -30,7 +30,7 @@ or corner to resize it; the size is kept. It has:
   the chat window): "Connecting..." and "Opening..." until that is done or has failed, anything else for 10 seconds;
 - **Packs**: your unopened packs and decks with how many you have, each with an Open button (one at a time);
 - **Last opened**: the newest delivery as a grid of cards, five across, each with its picture, name (whole in a
-  tooltip), rarity, and a FOIL or LOOT tag. The rarity names are the game's own (Common, Uncommon, Rare, Ultra
+  tooltip), rarity, and a FOIL, LOOT or REDEEMED tag. The rarity names are the game's own (Common, Uncommon, Rare, Ultra
   Rare, Promo, Fixed, Raid, EQ, EQII, EQP, EQIIP). The border shows the rarity: dark grey common, silver uncommon,
   gold rare, a bright gradient for a foil, a mid grey for anything else. Above it, what was opened and how many came;
   below it, Open another (the same product, when you have one left), To packs, and the counts. At most 60 cards are
@@ -43,7 +43,8 @@ or corner to resize it; the size is kept. It has:
   game's own set filter gives them (Oathbound ... Debt of the Ratonga); a set it does not name shows as "Set 16".
   Filters and sort last for the session (they are not saved). Without `client_dir` the tab still lists your cards,
   by archetype number and without pictures, and says so.
-- **A card's detail**: a click on a card in Last opened or Collection shows it over the grid (below).
+- **A card's detail**: a click on a card in Last opened or Collection shows it over the grid (below). For an
+  EverQuest loot card you own it has a Redeem button (see "Redeeming a loot card").
 
 The pictures come from your own `cards.rcc` (in `client_dir`). The plugin copies the ones the window shows, as they
 are in that file, into `ui/modern/cache/` in its own folder, where the window can load them: at most 400 files and
@@ -84,15 +85,67 @@ Everything comes from your own card files, read when you ask:
 `/lon card <name or number>` prints the same in the chat, at most 16 lines. `/lon debug card <number>` prints the
 card's own properties as they are in the file, with their numbers.
 
+A loot card's detail also says which game its item is for ("Loot for EverQuest" or "Loot for EverQuest II", property
+1220: the game's own loot preference dialog gives these two games the values 3 and 2). A loot card's redeemed twin
+(the copy the game stamps "redeemed") is tagged Redeemed, not LOOT.
+
 UNCONFIRMED, and therefore not shown (only `/lon debug card` shows the raw values): a second class (property 71234),
-the artist (71169, a number the game turns into a name from a table of its own), the loot card's game and item (1220,
-1221), and the keywords without a name.
+the artist (71169, a number the game turns into a name from a table of its own), the loot card's item number (1221: a
+catalogue number the server maps, not an EverQuest item ID; the client never sends it), and the keywords without a
+name.
 
 Not there yet: the card drawn as the game draws it. That would take the frame pieces in `cards.rcc`
 (`/images/card/template_<class>_<light|dark|neutral>[_ur].png` and the type, stat and text icons), the art placed in
 the frame's window, the game's Vera fonts from the same bundle, the stat numbers at their spots, and the rules text laid
 out in the frame's text box with the pictures inline (the game's layout, 0x10228c60, leaves the flavor text out when
 the text does not fit the box). None of it is needed to read a card.
+
+## Redeeming a loot card
+
+> **Not yet tried against a live card service.** The request is built exactly as the game's library builds it, but
+> no server has answered one from this plugin yet. A redeem uses up a loot card, and the item may never arrive.
+> Status: UNCONFIRMED against a live server. <!-- maintainer: replace this line once a live redeem has been tried -->
+
+A loot card stands for an item in EverQuest. Redeeming it asks the card service to grant that item: the card service
+does the granting, not this plugin and not the EverQuest client. The plugin sends the game's own request
+(class 441, version 3) and shows the answer.
+
+- **Which cards.** Redeem is offered only for a loot card you own that the game itself offers it for (product type
+  797 = 7), whose item is for EverQuest (property 1220 = 3). It is refused, with the reason, for EverQuest II loot (the
+  request carries no game, and nothing shows what the service does with an EverQuest II card asked for from inside
+  EverQuest), for the four physical items (they need a shipping address) and for the "choose a loot" cards (the
+  choice list's source is not known). Those two keys refuse whatever type their value is stored as, unless it is 0 or
+  false (in the card files they are whole numbers). A redeemed twin (797 = 8) offers nothing.
+- **In the window.** The card's detail has a Redeem button. It first shows what will happen, with the card's name and
+  how many you have: one copy is used up, the card service is asked to grant the item (it may not arrive), and it
+  cannot be undone. Only
+  Redeem under that sends it. One request at a time: the button is off while one waits.
+- **In the chat.** `/lon redeem <name or number>` shows the same confirmation; `/lon redeem confirm` sends it. The
+  confirmation expires after 60 seconds. It is never one command.
+- **Which copy.** The game shows the tradable and the non-tradable copies as two stacks and sends which one was
+  clicked. The plugin uses a non-tradable copy when you have one (keeping the tradable ones), else a tradable one, and
+  says which in the confirmation.
+- **The answer.** Success and each error the game names (unknown error, not owned, requirements not met, invalid data,
+  too many redeemed items not yet used, timeout, no choice made, not available yet, blocked from redeeming) give a
+  line in the window and in the chat. No answer within 60 seconds, a connection that ends first, an answer that
+  cannot be read, or the service's own "unknown error", "timeout" or an error it does not name gives "not known":
+  check your collection before you try again. Nothing is ever sent again by itself.
+- **A late answer.** The answer names only the card, not the request, so a late answer to a request that timed out
+  could not be told from the answer to a new request for the same card. So after an unknown outcome the plugin
+  refuses to redeem that card again for 5 minutes, also after a reconnect (nothing confirms that a late answer cannot
+  reach a later connection). The refusal and the card's detail say how long is left. An answer nobody waits for is
+  never counted as a success or a refusal; it is only logged.
+- **The collection** is not changed by the plugin. Whatever the service changes (probably the card replaced by its
+  redeemed twin) arrives as its usual updates.
+- **The log** gets one line when a request is sent (the archetype and the copy's flag), one when it ends ("redeem
+  ended": the archetype, the outcome and the response code; also when the plugin is unloaded with a request out), and
+  a warning for every redeem answer not matched to a request (its archetype, response and code). No account or
+  session data.
+
+UNCONFIRMED until a live try: whether the card service answers this request at all (it may ignore it or end the
+connection); what it does with the copy's flag (tradable_state: the plugin sends 1 for a tradable copy and 0 for a
+non-tradable one, as the game does for the stack clicked); what it changes in the collection; and how, and whether,
+the item reaches your character in EverQuest.
 
 ## How it connects
 
@@ -128,6 +181,8 @@ The plugin only reads that folder; it never writes into it.
 | `/lon collection [text]` | how many cards you have, and the first ones whose name, keywords or rules text hold the text (all of them without a text) |
 | `/lon card <name or number>` | a card's detail in the chat (above): the exact name first, then a name that starts with the text, then one that holds it; an archetype number works too. Says how many other cards matched |
 | `/lon open <index> [count]` | open `count` (default 1, at most 4) of the product with that number in the last `/lon packs` list |
+| `/lon redeem <name or number>` | the confirmation for redeeming that loot card (above); nothing is sent yet |
+| `/lon redeem confirm` | sends the redeem `/lon redeem` asked about, within 60 seconds of it |
 | `/lon set client_dir <path>` | the Legends of Norrath folder, as a full path; `/lon set client_dir` alone clears it |
 | `/lon set transport auto\|relay\|tcp` | how to reach the card service (above); counts from the next connection |
 | `/lon close` | end the connection |
@@ -188,10 +243,11 @@ sources, `${HAILSTONE_LON_DIR}` on its include path, and `plugins/lon/` in its `
 |---|---|
 | `lon_wire` | the card game's encoding: compact integers, strings, object headers, instance IDs, frames |
 | `lon_messages` | the messages the plugin sends and reads |
-| `lon_session` | the connection's state machine: login, collection, opening |
+| `lon_session` | the connection's state machine: login, collection, opening, redeeming |
 | `lon_announce` | the server's announcement packet and its relay address |
 | `lon_inflate`, `lon_rcc`, `lon_carddata` | the card names and properties from the game's own files |
 | `lon_carddetail` | a card made readable: numbers, type line, keywords, rules and flavor text as paragraphs, set names |
+| `lon_redeem` | which loot cards may be redeemed, which copy, and the confirmation and answer texts |
 | `lon_collection` | a saved collection file |
 | `lon_text` | the `/lon` command line and the chat lines |
 | `lon_view` | what the card window shows: rows, cards, the collection's filtered and sorted list, counts, the status line, and a revision |
@@ -221,6 +277,7 @@ The signing key never goes into this repository or onto GitHub.
 - The EQ account name: the client's plugin interface does not give it, so the login sends an empty user name. The
   character name is not sent either.
 - Playing matches, trading, the store, challenges between players.
+- Redeeming physical items, "choose a loot" cards and EverQuest II loot (see "Redeeming a loot card").
 - Saving the collection between sessions: it is received fresh on every connection.
 - Sound, macOS.
 

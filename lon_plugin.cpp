@@ -31,6 +31,7 @@ HAILSTONE_PLUGIN
 #include "lon_carddata.h"
 #include "lon_carddetail.h"
 #include "lon_rcc.h"
+#include "lon_redeem.h"
 #include "lon_session.h"
 #include "lon_text.h"
 #include "lon_transport_host.h"
@@ -48,6 +49,7 @@ constexpr std::string_view kTempSuffix = ".tmp";
 constexpr std::uint32_t kDefaultChatColor = 0; // write_chat: 0 is the chat window's default colour
 constexpr std::size_t kHostPathBufferSize = 4096;
 constexpr int kLogDebug = 0; // host->log levels run 0 debug .. 3 error
+constexpr int kLogInfo = 1;
 constexpr int kLogWarning = 2;
 // The card files below client_dir (lon_carddata.h).
 constexpr std::string_view kDataDir = "data";
@@ -255,12 +257,18 @@ public:
                 host->remove_ui_function(host->host, name);
         }
         session_.close();
+        // A redeem still waiting ends here as "outcome unknown": logged, so no "redeem sent" line is left without its
+        // end (the chat is not written while the plugin is being unloaded).
+        while (std::optional<lon::session::Event> e = session_.next_event()) {
+            if (e->kind == lon::session::EventKind::redeem_finished) log_redeem_end(*e);
+        }
         forget_announcement();
     }
 
     void pulse() {
         session_.pulse(now_ms()); // returns at once when no session runs
         while (std::optional<lon::session::Event> e = session_.next_event()) on_event(*e);
+        redeem_lost_line_.clear(); // (only for a failure drained right after it)
         // An open that got no delivery in time is given up (lon_view.h kOpenNoticeLifetimeMs).
         if (pending_open_ && lon::view::open_wait_over(pending_open_since_, now_ms())) {
             pending_open_.reset();
@@ -285,6 +293,7 @@ public:
             listed_.clear();
             delivery_.reset();
             pending_open_.reset();
+            pending_confirm_.reset();
             notice_ = lon::view::Notice{};
             dirty_ = true;
         }
@@ -323,6 +332,8 @@ private:
         case lon::text::Action::collection: collection(c.value); return;
         case lon::text::Action::card: card(c.value); return;
         case lon::text::Action::open: open(c.index, c.count); return;
+        case lon::text::Action::redeem: redeem_ask(c.value); return;
+        case lon::text::Action::redeem_confirm: redeem_confirm(); return;
         case lon::text::Action::set:
             if (c.key == lon::text::kKeyTransport) set_transport(c.value);
             else set_client_dir(c.value);
@@ -417,8 +428,9 @@ private:
 
     void close() {
         const bool was_running = session_.status().phase != lon::session::Phase::idle;
-        session_.close();
+        session_.close(); // (a redeem still waiting ends as "outcome unknown" on the next pulse)
         pending_open_.reset();
+        pending_confirm_.reset();
         say(was_running ? "Disconnected from the card service." : "Not connected.");
     }
 
@@ -551,6 +563,104 @@ private:
         say("Opening " + std::to_string(count) + " " + name + "...", lon::view::NoticeKind::opening);
     }
 
+    // --- Redeeming a loot card (lon_redeem.h) ---
+    // Two steps always: /lon redeem <card> (or the detail's Redeem button) shows what it does, and only
+    // /lon redeem confirm (or the window's own confirmation) sends it. Every step checks everything again.
+
+    // Why `archetype` cannot be redeemed now ("" when it can); `copy`: the copy to use (true: a tradable one).
+    std::string redeem_refusal(std::int32_t archetype, std::optional<bool>& copy) {
+        copy.reset();
+        if (!ready()) {
+            return std::string("Cannot redeem yet: the collection is not ready (") +
+                   lon::session::to_string(session_.status().phase) + ").";
+        }
+        if (session_.redeem_pending()) return "Another redeem is still waiting for its answer.";
+        if (const std::optional<lon::session::Millis> left = session_.redeem_hold_left(archetype)) {
+            return "Cannot redeem " + lon::text::card_name(cards(), archetype) + ". " + lon::redeem::hold_text(*left);
+        }
+        ensure_cards();
+        if (!cards_) return "Redeeming needs card data: " + cards_state_;
+        const std::string name = lon::text::card_name(cards(), archetype);
+        const lon::redeem::Verdict verdict = lon::redeem::verdict(*cards_, archetype);
+        if (verdict != lon::redeem::Verdict::offer)
+            return name + ": " + lon::redeem::refusal(verdict, lon::redeem::game_label(*cards_, archetype));
+        const lon::view::Owned o = owned(archetype);
+        copy = lon::redeem::copy_to_use(lon::redeem::Copies{o.count, o.untradable});
+        if (!copy) return "You have no " + name + " to redeem.";
+        return {};
+    }
+
+    // /lon redeem <name or number>: the confirmation, kept for /lon redeem confirm.
+    void redeem_ask(const std::string& query) {
+        pending_confirm_.reset();
+        if (!ensure_connected()) return;
+        ensure_cards();
+        if (!cards_) {
+            say("Redeeming needs card data: " + cards_state_);
+            return;
+        }
+        const lon::detail::Match m = lon::detail::find_card(*cards_, query);
+        if (!m.archetype) {
+            say("No card has \"" + lon::text::printable(query, lon::detail::kMaxQueryBytes) + "\" in its name.");
+            return;
+        }
+        std::optional<bool> copy;
+        if (const std::string refusal = redeem_refusal(*m.archetype, copy); !refusal.empty()) {
+            say(refusal);
+            return;
+        }
+        const lon::view::Owned o = owned(*m.archetype);
+        pending_confirm_ = lon::redeem::PendingConfirm{*m.archetype, *copy, now_ms()};
+        chat_lines(lon::redeem::confirm_lines(lon::text::card_name(cards(), *m.archetype),
+                                              lon::redeem::Copies{o.count, o.untradable}, *copy));
+        chat("Type /lon redeem confirm within " +
+             std::to_string(lon::redeem::kConfirmLifetimeMs / lon::text::kMillisPerSecond) +
+             " seconds to go ahead; nothing is sent until then.");
+    }
+
+    // /lon redeem confirm: sends the confirmation /lon redeem <card> left, if it has not expired.
+    void redeem_confirm() {
+        if (!pending_confirm_) {
+            say("Nothing to confirm: /lon redeem <name or number> first.");
+            return;
+        }
+        const lon::redeem::PendingConfirm p = *pending_confirm_;
+        pending_confirm_.reset();
+        if (lon::redeem::confirm_expired(p, now_ms())) {
+            say("That confirmation expired; nothing was sent. /lon redeem <name or number> asks again.");
+            return;
+        }
+        send_redeem(p.archetype, p.tradable_copy);
+    }
+
+    // Sends the request after a confirmation for that card and that copy; refused when anything changed since.
+    void send_redeem(std::int32_t archetype, bool expected_copy) {
+        std::optional<bool> copy;
+        if (const std::string refusal = redeem_refusal(archetype, copy); !refusal.empty()) {
+            say(refusal);
+            return;
+        }
+        const std::string name = lon::text::card_name(cards(), archetype);
+        if (*copy != expected_copy) {
+            say("Your copies of " + name + " changed since you confirmed; nothing was sent. Look again first.");
+            return;
+        }
+        const lon::session::RedeemStart result = session_.redeem(archetype, *copy);
+        if (result != lon::session::RedeemStart::sent) {
+            log_line(kLogWarning, "lon: redeem of archetype " + std::to_string(archetype) + " not sent: " +
+                                      lon::session::to_string(result));
+            say("Cannot redeem " + name + ": " + lon::session::to_string(result) +
+                (result == lon::session::RedeemStart::send_failed
+                     ? ". If the connection dropped, check your collection after you connect again."
+                     : "."));
+            return;
+        }
+        log_line(kLogInfo, "lon: redeem sent: archetype " + std::to_string(archetype) + ", tradable_state " +
+                               std::to_string(*copy ? lon::msg::kTradableStateTradable
+                                                    : lon::msg::kTradableStateNonTradable));
+        say("Redeeming " + name + "...", lon::view::NoticeKind::redeeming);
+    }
+
     void set_client_dir(const std::string& value) {
         if (!value.empty()) {
             const fs::path dir = path_from_utf8(value);
@@ -620,7 +730,8 @@ private:
             chat("No card has \"" + lon::text::printable(query, lon::detail::kMaxQueryBytes) + "\" in its name.");
             return;
         }
-        const lon::view::DetailView d = lon::view::detail_view(cards(), *m.archetype, owned(*m.archetype), {});
+        const lon::view::DetailView d = lon::view::detail_view(cards(), *m.archetype, owned(*m.archetype), {},
+                                                               session_.redeem_hold_left(*m.archetype));
         chat_lines(lon::view::card_lines(d, m.others));
     }
 
@@ -685,15 +796,45 @@ private:
             listed_.clear();
             log_line(kLogDebug, "lon: " + std::to_string(e.instances.size()) + " instances removed");
             return;
+        case lon::session::EventKind::redeem_stray:
+            // Never credited to a request: logged so that a late answer after a timeout can still be found.
+            log_line(kLogWarning, "lon: redeem answer not matched to a request: archetype " +
+                                      std::to_string(e.archetype) + ", response " + (e.granted ? "1" : "0") +
+                                      ", code " + std::to_string(e.code));
+            return;
+        case lon::session::EventKind::redeem_finished: {
+            // The collection is left as it is: whatever the service changes comes as its own sync messages.
+            log_redeem_end(e);
+            ensure_cards();
+            const std::string line = lon::text::printable(
+                lon::redeem::outcome_line(lon::text::card_name(cards(), e.archetype), e.redeem, e.code, e.text),
+                lon::view::kMaxNoticeBytes);
+            say(line);
+            if (e.redeem == lon::session::RedeemOutcome::unknown) redeem_lost_line_ = line;
+            return;
+        }
         case lon::session::EventKind::failed:
             last_failure_ = e.text;
             // ws_open said no before any connection existed, so there is no ws_error text; the client logs why.
             if (kind_ == lon::text::TransportKind::websocket && ws_.open_refused())
                 last_failure_ += " (the client refused the WebSocket; see the client's log)";
             pending_open_.reset();
+            pending_confirm_.reset();
             say("Card service: " + lon::text::printable(last_failure_) + ". Type /lon to connect again.");
+            // A redeem the failure cut short stays in the window's notice too (it is in the chat already).
+            if (!redeem_lost_line_.empty()) {
+                notice_.text = lon::text::printable(redeem_lost_line_ + " " + notice_.text, lon::view::kMaxNoticeBytes);
+            }
             return;
         }
+    }
+
+    void log_redeem_end(const lon::session::Event& e) {
+        std::string log = "lon: redeem ended: archetype " + std::to_string(e.archetype) + ", outcome " +
+                          lon::session::to_string(e.redeem);
+        if (e.redeem != lon::session::RedeemOutcome::unknown) log += ", response code " + std::to_string(e.code);
+        if (!e.text.empty()) log += " (" + lon::text::printable(e.text) + ")";
+        log_line(e.redeem == lon::session::RedeemOutcome::granted ? kLogInfo : kLogWarning, log);
     }
 
     // --- The card window (ui/modern/lon.lua) ---
@@ -705,7 +846,8 @@ private:
     //   view()                  the whole view, as a table (only when rev moved)
     //   act(name, a, b)         open (a: the row's 1-based index, b: its archetype), again, connect, close, tab (a:
     //                           "packs", "last" or "collection"), filter (a: search, kind, rarity, foil, set or
-    //                           sort; b: its value), clear (the filters, not the sort)
+    //                           sort; b: its value), clear (the filters, not the sort), redeem (a: the loot card,
+    //                           b: true for a tradable copy; after the window's own confirmation)
     // Every action goes through the code the text commands use, with the same refusals; a refusal is also the
     // window's notice line.
 
@@ -803,6 +945,14 @@ private:
         case lon::view::Action::clear:
             if (collection_.clear_filters()) dirty_ = true;
             return;
+        case lon::view::Action::redeem: {
+            // (sent by the window only after its own confirmation; everything is checked again here)
+            const std::optional<std::int64_t> archetype = arg_int(args, 1);
+            if (!archetype || *archetype <= 0 || *archetype > std::numeric_limits<std::int32_t>::max()) return;
+            pending_confirm_.reset();
+            send_redeem(static_cast<std::int32_t>(*archetype), arg_bool(args, 2));
+            return;
+        }
         }
     }
 
@@ -904,6 +1054,7 @@ private:
             o.field("border", lon::view::to_string(c.border));
             o.field("foil", c.foil);
             o.field("loot", c.loot);
+            o.field("redeemed", c.redeemed);
             o.field("product", c.product);
             o.field("art", c.picture.path);
             o.field("pending", c.picture.pending);
@@ -955,7 +1106,8 @@ private:
                 };
             }
             ensure_cards();
-            d = lon::view::detail_view(cards(), *archetype, owned(*archetype), picture_for);
+            d = lon::view::detail_view(cards(), *archetype, owned(*archetype), picture_for,
+                                       session_.redeem_hold_left(*archetype));
             d.index = static_cast<std::size_t>(index);
         }
         d.total = total;
@@ -989,10 +1141,19 @@ private:
         o.field("rarity", d.rarity);
         o.field("foil", d.foil);
         o.field("loot", d.loot);
+        o.field("redeemed", d.redeemed);
         o.field("product", d.product);
         o.field("owned", d.owned);
         o.field("art", d.picture.path);
         o.field("pending", d.picture.pending);
+        o.field("game", d.game);
+        o.field("can_redeem", d.can_redeem);
+        o.field("redeem_tradable", d.redeem_tradable);
+        o.field("redeem_note", d.redeem_note);
+        o.key("redeem_confirm");
+        o.array();
+        for (const std::string& line : d.redeem_confirm) o.value(line);
+        o.end();
         o.end();
     }
 
@@ -1055,7 +1216,9 @@ private:
         if (dirty_) products_ = cards_ && ready() ? products() : std::vector<lon::text::ProductEntry>{};
         const lon::view::StatusFacts facts = status_facts();
         const lon::view::Status now = lon::view::status(facts);
-        std::string notice = lon::view::current_notice(notice_, facts.session.phase, now_ms(), pending_open_.has_value());
+        const bool redeeming = session_.redeem_pending().has_value();
+        std::string notice = lon::view::current_notice(notice_, facts.session.phase, now_ms(), pending_open_.has_value(),
+                                                       redeeming);
         if (!dirty_ && now == last_status_ && pictures == last_pictures_ && notice == last_notice_)
             return model_.revision();
         dirty_ = false;
@@ -1068,6 +1231,7 @@ private:
         in.tab_serial = tab_serial_;
         in.open_serial = open_serial_;
         in.notice = std::move(notice);
+        in.redeem_pending = redeeming;
         in.status = facts;
         in.products = products_;
         in.delivery = delivery_ ? &*delivery_ : nullptr;
@@ -1107,6 +1271,7 @@ private:
         o.field("can_connect", v.status.can_connect);
         o.field("can_close", v.status.can_close);
         o.field("notice", v.notice);
+        o.field("redeem_pending", v.redeem_pending);
         o.field("pack_total", v.pack_total);
         o.key("packs");
         o.array();
@@ -1168,6 +1333,7 @@ private:
             o.field("border", lon::view::to_string(c.border));
             o.field("foil", c.foil);
             o.field("loot", c.loot);
+            o.field("redeemed", c.redeemed);
             o.field("product", c.product);
             o.field("art", c.picture.path);
             o.field("pending", c.picture.pending);
@@ -1263,6 +1429,8 @@ private:
     std::optional<lon::view::Delivery> delivery_; // the newest
     std::optional<std::int32_t> pending_open_;    // the product of an open sent and not yet delivered
     lon::session::Millis pending_open_since_ = 0;
+    std::optional<lon::redeem::PendingConfirm> pending_confirm_; // /lon redeem waiting for /lon redeem confirm
+    std::string redeem_lost_line_; // a redeem's "outcome unknown" line in this pulse's events (see on_event)
     std::optional<lon::art::Cache> art_;
     bool art_error_logged_ = false;
     // The Collection tab (ensure_collection).

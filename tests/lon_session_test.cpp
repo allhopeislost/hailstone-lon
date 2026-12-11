@@ -826,3 +826,284 @@ TEST_CASE("session: the trace ring") {
         CHECK(rig.session.status().pings_sent == 0);
     }
 }
+
+// --- Redeeming a loot card ---
+
+namespace {
+
+// In standard(): the first kNonTradable instances (the first five archetypes) are not tradable, the rest are.
+constexpr std::int32_t kOnlyNonTradable = kFirstArchetype;
+constexpr std::int32_t kOnlyTradable = kFirstArchetype + 10;
+constexpr std::int32_t kNotOwned = 1'950'001;
+
+std::vector<Event> events_of(const std::vector<Event>& events, EventKind kind) {
+    std::vector<Event> out;
+    for (const Event& e : events) {
+        if (e.kind == kind) out.push_back(e);
+    }
+    return out;
+}
+std::vector<Event> redeem_events(const std::vector<Event>& events) {
+    return events_of(events, EventKind::redeem_finished);
+}
+std::vector<Event> stray_events(const std::vector<Event>& events) { return events_of(events, EventKind::redeem_stray); }
+
+} // namespace
+
+TEST_CASE("session: redeem, granted") {
+    using lon::session::RedeemOutcome;
+    using lon::session::RedeemStart;
+    Rig rig(standard());
+    CHECK(rig.session.redeem(kOnlyTradable, true) == RedeemStart::not_ready);
+    REQUIRE(rig.start());
+    CHECK(rig.session.redeem(kOnlyTradable, true) == RedeemStart::not_ready); // not logged in yet
+    REQUIRE(rig.run_until(Phase::ready));
+    rig.drain();
+
+    // Refusals before anything is sent.
+    CHECK(rig.session.redeem(0, true) == RedeemStart::bad_archetype);
+    CHECK(rig.session.redeem(kNotOwned, true) == RedeemStart::not_held);
+    CHECK(rig.session.redeem(kOnlyNonTradable, true) == RedeemStart::not_held); // no tradable copy
+    CHECK(rig.session.redeem(kOnlyTradable, false) == RedeemStart::not_held);   // no non-tradable copy
+    CHECK(rig.server.redeem_requests.empty());
+
+    const std::size_t before = rig.session.collection().instance_count();
+    REQUIRE(rig.session.redeem(kOnlyTradable, true) == RedeemStart::sent);
+    CHECK(rig.session.redeem_pending() == std::optional<std::int32_t>(kOnlyTradable));
+    CHECK(rig.session.redeem(kOnlyNonTradable, false) == RedeemStart::busy); // one at a time
+    REQUIRE(rig.server.redeem_requests.size() == 1);
+    const lon::msg::RedeemItemGrant& sent = rig.server.redeem_requests[0];
+    CHECK(sent.version == lon::msg::kVersionRedeemItemGrant);
+    CHECK(sent.account_id == rig.server.behaviour().account_id);
+    CHECK(sent.item_grant_archetype_id == kOnlyTradable);
+    CHECK(sent.has_properties);
+    CHECK_FALSE(sent.response);
+    CHECK(sent.error_code == 0);
+    CHECK_FALSE(sent.is_conversion);
+    CHECK(sent.alternate_item_grant_archetype_id == 0);
+    CHECK(sent.tradable_state == lon::msg::kTradableStateTradable);
+    CHECK_FALSE(rig.server.bad_routing); // the store's routing, checked by the fake server
+    CHECK_FALSE(rig.server.bad_message);
+
+    rig.pulse(3);
+    const std::vector<Event> done = redeem_events(rig.drain());
+    REQUIRE(done.size() == 1);
+    CHECK(done[0].archetype == kOnlyTradable);
+    CHECK(done[0].redeem == RedeemOutcome::granted);
+    CHECK_FALSE(rig.session.redeem_pending());
+    // The session changes nothing itself: the server's sync messages would.
+    CHECK(rig.session.collection().instance_count() == before);
+    CHECK(rig.session.status().phase == Phase::ready);
+
+    // A non-tradable copy sends tradable_state 0.
+    REQUIRE(rig.session.redeem(kOnlyNonTradable, false) == RedeemStart::sent);
+    REQUIRE(rig.server.redeem_requests.size() == 2);
+    CHECK(rig.server.redeem_requests[1].tradable_state == lon::msg::kTradableStateNonTradable);
+}
+
+TEST_CASE("session: redeem, each error code") {
+    using lon::session::RedeemOutcome;
+    for (const std::int32_t code :
+         {lon::msg::kRedeemErrorUnknown, lon::msg::kRedeemErrorNotOwned, lon::msg::kRedeemErrorRequirements,
+          lon::msg::kRedeemErrorInvalidData, lon::msg::kRedeemErrorTooManyUnclaimed, lon::msg::kRedeemErrorTimeout,
+          lon::msg::kRedeemErrorNoChoice, lon::msg::kRedeemErrorNotAvailableYet, lon::msg::kRedeemErrorBlocked}) {
+        INFO("code " << code);
+        FakeBehaviour b = standard();
+        b.redeem_response = false;
+        b.redeem_error = code;
+        Rig rig(std::move(b));
+        REQUIRE(rig.start());
+        REQUIRE(rig.run_until(Phase::ready));
+        REQUIRE(rig.session.redeem(kOnlyTradable, true) == lon::session::RedeemStart::sent);
+        rig.pulse(3);
+        const std::vector<Event> done = redeem_events(rig.drain());
+        REQUIRE(done.size() == 1);
+        CHECK(done[0].redeem == RedeemOutcome::refused);
+        CHECK(done[0].code == code);
+        CHECK(rig.session.status().phase == Phase::ready);
+    }
+}
+
+TEST_CASE("session: redeem without a usable answer") {
+    using lon::session::RedeemOutcome;
+    using lon::session::RedeemStart;
+    SUBCASE("no answer: the wait ends with an unknown outcome and nothing is sent again") {
+        FakeBehaviour b = standard();
+        b.answer_redeem = false;
+        Rig rig(std::move(b));
+        REQUIRE(rig.start());
+        REQUIRE(rig.run_until(Phase::ready));
+        rig.drain();
+        REQUIRE(rig.session.redeem(kOnlyTradable, true) == RedeemStart::sent);
+        rig.pulse(static_cast<std::size_t>(lon::session::kRedeemTimeoutMs / kSlowStep) - 2, kSlowStep);
+        CHECK(redeem_events(rig.drain()).empty());
+        CHECK(rig.session.redeem_pending());
+        rig.pulse(3, kSlowStep);
+        const std::vector<Event> done = redeem_events(rig.drain());
+        REQUIRE(done.size() == 1);
+        CHECK(done[0].redeem == RedeemOutcome::unknown);
+        CHECK_FALSE(done[0].text.empty());
+        CHECK_FALSE(rig.session.redeem_pending());
+        CHECK(rig.server.redeem_requests.size() == 1);
+        CHECK(rig.session.status().phase == Phase::ready);
+    }
+    SUBCASE("the connection drops while waiting") {
+        FakeBehaviour b = standard();
+        b.answer_redeem = false;
+        Rig rig(std::move(b));
+        REQUIRE(rig.start());
+        REQUIRE(rig.run_until(Phase::ready));
+        rig.drain();
+        REQUIRE(rig.session.redeem(kOnlyTradable, true) == RedeemStart::sent);
+        rig.server.drop(rig.server.server_handle());
+        rig.pulse(2);
+        const std::vector<Event> events = rig.drain();
+        REQUIRE(events.size() == 2);
+        CHECK(events[0].kind == EventKind::redeem_finished); // first the redeem, then the failure
+        CHECK(events[0].redeem == RedeemOutcome::unknown);
+        CHECK(events[1].kind == EventKind::failed);
+        CHECK_FALSE(rig.session.redeem_pending());
+    }
+    SUBCASE("closed while waiting") {
+        FakeBehaviour b = standard();
+        b.answer_redeem = false;
+        Rig rig(std::move(b));
+        REQUIRE(rig.start());
+        REQUIRE(rig.run_until(Phase::ready));
+        rig.drain();
+        REQUIRE(rig.session.redeem(kOnlyTradable, true) == RedeemStart::sent);
+        rig.session.close();
+        const std::vector<Event> done = redeem_events(rig.drain());
+        REQUIRE(done.size() == 1);
+        CHECK(done[0].redeem == RedeemOutcome::unknown);
+    }
+    SUBCASE("an answer for another card first: skipped, the own answer still counts") {
+        FakeBehaviour b = standard();
+        b.redeem_other_archetype = kOnlyNonTradable;
+        Rig rig(std::move(b));
+        REQUIRE(rig.start());
+        REQUIRE(rig.run_until(Phase::ready));
+        rig.drain();
+        const std::uint64_t skipped = rig.session.skipped_count();
+        REQUIRE(rig.session.redeem(kOnlyTradable, true) == RedeemStart::sent);
+        rig.pulse(3);
+        const std::vector<Event> events = rig.drain();
+        const std::vector<Event> done = redeem_events(events);
+        REQUIRE(done.size() == 1);
+        CHECK(done[0].archetype == kOnlyTradable);
+        CHECK(done[0].redeem == RedeemOutcome::granted);
+        CHECK(rig.session.skipped_count() == skipped + 1);
+        const std::vector<Event> stray = stray_events(events); // the other card's answer, for the log
+        REQUIRE(stray.size() == 1);
+        CHECK(stray[0].archetype == kOnlyNonTradable);
+    }
+    SUBCASE("an answer that does not decode: unknown outcome, the session goes on") {
+        FakeBehaviour b = standard();
+        b.answer_redeem = false;
+        Rig rig(std::move(b));
+        REQUIRE(rig.start());
+        REQUIRE(rig.run_until(Phase::ready));
+        rig.drain();
+        REQUIRE(rig.session.redeem(kOnlyTradable, true) == RedeemStart::sent);
+        lon::msg::RedeemItemGrant answer = rig.server.redeem_requests.at(0);
+        answer.response = true;
+        std::optional<std::vector<std::byte>> object = lon::msg::encode(answer);
+        REQUIRE(object);
+        object->push_back(std::byte{0}); // one byte after the last field
+        rig.server.push_message(rig.server.server_handle(), *object);
+        rig.pulse(2);
+        const std::vector<Event> done = redeem_events(rig.drain());
+        REQUIRE(done.size() == 1);
+        CHECK(done[0].redeem == RedeemOutcome::unknown);
+        CHECK(rig.session.status().phase == Phase::ready);
+    }
+    SUBCASE("an answer nobody asked for is skipped") {
+        Rig rig(standard());
+        REQUIRE(rig.start());
+        REQUIRE(rig.run_until(Phase::ready));
+        rig.drain();
+        lon::msg::RedeemItemGrant answer;
+        answer.item_grant_archetype_id = kOnlyTradable;
+        answer.response = true;
+        const std::optional<std::vector<std::byte>> object = lon::msg::encode(answer);
+        REQUIRE(object);
+        const std::uint64_t skipped = rig.session.skipped_count();
+        rig.server.push_message(rig.server.server_handle(), *object);
+        rig.pulse(2);
+        const std::vector<Event> events = rig.drain();
+        CHECK(redeem_events(events).empty());
+        const std::vector<Event> stray = stray_events(events);
+        REQUIRE(stray.size() == 1); // for the log: what it claimed
+        CHECK(stray[0].archetype == kOnlyTradable);
+        CHECK(stray[0].granted);
+        CHECK(rig.session.skipped_count() == skipped + 1);
+        CHECK(rig.session.status().phase == Phase::ready);
+    }
+    SUBCASE("a late answer after a timeout is never credited, and the card is held") {
+        FakeBehaviour b = standard();
+        b.answer_redeem = false;
+        Rig rig(std::move(b));
+        REQUIRE(rig.start());
+        REQUIRE(rig.run_until(Phase::ready));
+        rig.drain();
+        REQUIRE(rig.session.redeem(kOnlyTradable, true) == RedeemStart::sent);
+        rig.pulse(static_cast<std::size_t>(lon::session::kRedeemTimeoutMs / kSlowStep) + 1, kSlowStep);
+        REQUIRE(redeem_events(rig.drain()).size() == 1); // unknown
+        // A new request for the same card is refused: its answer could not be told from the old one's.
+        CHECK(rig.session.redeem_held(kOnlyTradable));
+        CHECK(rig.session.redeem(kOnlyTradable, true) == RedeemStart::held);
+        CHECK(rig.server.redeem_requests.size() == 1);
+        // The old request's answer arrives late: logged as stray, no outcome.
+        lon::msg::RedeemItemGrant late = rig.server.redeem_requests.at(0);
+        late.response = true;
+        const std::optional<std::vector<std::byte>> object = lon::msg::encode(late);
+        REQUIRE(object);
+        rig.server.push_message(rig.server.server_handle(), *object);
+        rig.pulse(2);
+        const std::vector<Event> events = rig.drain();
+        CHECK(redeem_events(events).empty());
+        CHECK(stray_events(events).size() == 1);
+        // Another card is not held.
+        CHECK_FALSE(rig.session.redeem_held(kOnlyNonTradable));
+        CHECK(rig.session.redeem(kOnlyNonTradable, false) == RedeemStart::sent);
+    }
+    SUBCASE("the hold ends after kRedeemHoldMs") {
+        FakeBehaviour b = standard();
+        b.answer_redeem = false;
+        b.real_order = true; // the server answers pings, so the connection does not go silent meanwhile
+        Rig rig(std::move(b));
+        REQUIRE(rig.start());
+        REQUIRE(rig.run_until(Phase::ready));
+        rig.drain();
+        REQUIRE(rig.session.redeem(kOnlyTradable, true) == RedeemStart::sent);
+        rig.pulse(static_cast<std::size_t>(lon::session::kRedeemTimeoutMs / kSlowStep) + 1, kSlowStep);
+        CHECK(rig.session.redeem_held(kOnlyTradable));
+        CHECK(rig.session.redeem_hold_left(kOnlyTradable) == std::optional<Millis>(lon::session::kRedeemHoldMs - kSlowStep));
+        rig.pulse(static_cast<std::size_t>(lon::session::kRedeemHoldMs / kSlowStep) + 1, kSlowStep);
+        REQUIRE(rig.session.status().phase == Phase::ready);
+        CHECK_FALSE(rig.session.redeem_held(kOnlyTradable));
+        CHECK(rig.session.redeem(kOnlyTradable, true) == RedeemStart::sent);
+    }
+    SUBCASE("start() right after close() keeps the redeem's end; the hold survives the reconnect") {
+        FakeBehaviour b = standard();
+        b.answer_redeem = false;
+        Rig rig(std::move(b));
+        REQUIRE(rig.start());
+        REQUIRE(rig.run_until(Phase::ready));
+        rig.drain();
+        REQUIRE(rig.session.redeem(kOnlyTradable, true) == RedeemStart::sent);
+        rig.session.close();
+        REQUIRE(rig.start());
+        const std::vector<Event> done = redeem_events(rig.drain());
+        REQUIRE(done.size() == 1);
+        CHECK(done[0].redeem == RedeemOutcome::unknown);
+        REQUIRE(rig.run_until(Phase::ready));
+        CHECK(rig.session.redeem_held(kOnlyTradable));
+        const std::optional<Millis> left = rig.session.redeem_hold_left(kOnlyTradable);
+        REQUIRE(left);
+        CHECK(*left > 0);
+        CHECK(*left <= lon::session::kRedeemHoldMs);
+        CHECK(rig.session.redeem(kOnlyTradable, true) == lon::session::RedeemStart::held);
+        CHECK(rig.server.redeem_requests.size() == 1); // (the new connection's server saw none)
+    }
+}
