@@ -36,16 +36,63 @@ or corner to resize it; the size is kept. It has:
   below it, Open another (the same product, when you have one left), To packs, and the counts. At most 60 cards are
   in the grid; the rest are counted;
 - **Collection**: every card, pack and deck you own, as the same cells with how many you have ("x3"), five across
-  and scrolling. Above it: a search on the name, filters by kind (cards, loot, packs and decks), rarity (Common,
-  Uncommon, Rare, Ultra Rare, Promo, Fixed, Raid, or other), foil only
-  and set, and the sort (set and collector number, name, rarity, count), with the totals. A card's tooltip gives its
-  whole name, set and number, rarity, type, and how many you have and how many of those are not tradable. Sets are
-  shown as "Set 3": the card data names no sets. Filters and sort last for the session (they are not saved).
-  Without `client_dir` the tab still lists your cards, by archetype number and without pictures, and says so.
+  and scrolling. Above it: a search on the name, the keywords and the rules text, filters by kind (cards, loot, packs
+  and decks), rarity (Common, Uncommon, Rare, Ultra Rare, Promo, Fixed, Raid, or other), foil only and set, and the
+  sort (set and collector number, name, rarity, count), with the totals. A card's tooltip gives its whole name, set
+  and number, rarity, type, and how many you have and how many of those are not tradable. Sets have the names the
+  game's own set filter gives them (Oathbound ... Debt of the Ratonga); a set it does not name shows as "Set 16".
+  Filters and sort last for the session (they are not saved). Without `client_dir` the tab still lists your cards,
+  by archetype number and without pictures, and says so.
+- **A card's detail**: a click on a card in Last opened or Collection shows it over the grid (below).
 
 The pictures come from your own `cards.rcc` (in `client_dir`). The plugin copies the ones the window shows, as they
 are in that file, into `ui/modern/cache/` in its own folder, where the window can load them: at most 400 files and
 64 MB, the least recently shown removed first, one written per pulse. Deleting the folder is safe; it is made again.
+
+## The card detail
+
+A click on a card in the Last opened or Collection grid shows that card in place of the grid: its picture larger, its
+name, its type line ("Unit, Orc, Undead"), its item slot, class and alignment (Light or Shadow), its numbers with their
+names (Cost, Attack, Defense, Damage bonus, Health, Level), the set, collector number and rarity, and how many you have;
+under those its keywords, its rules text in paragraphs and its flavor text, all wrapped to the window's width and
+scrolling inside it when long. Keywords are drawn in the link colour, the rules text's bold words in the heading colour,
+the game's pictures in it as their markers ([MAIN], [ATT], [DEF], [Good], [Evil], and ">>" for the arrow) in gold, and
+the flavor text quieter. Previous and Next (or the left and right arrow keys) step through the grid's list in its
+current order; Close or Esc goes back to the grid. It is drawn over the grid, in the tab it was opened from, the way
+the Modern pack shows an item's or a spell's details in a card of their own over what was clicked; a pane beside the
+grid would leave too little width for five cards at the window's smallest size. When the list is built again (a
+delivery, a sync, between the grid's last answer and the click too) and another card is at its place, or its place is
+no longer in the list, the detail closes. If "Close with Esc" is ticked for the window
+(its right-click menu), Esc closes the window too.
+
+Everything comes from your own card files, read when you ask:
+
+- the rules text is the card's own text property (or, for 719 loot cards, the loot card's they copy); there are no
+  message numbers or placeholders in it. It is decoded the way the game decodes it: the glossary links are taken out,
+  `<b>` is bold, line breaks make paragraphs, the five markers and the arrow are the game's pictures, other tags show
+  nothing, and runs of spaces are one space. All 5798 rules texts and 4087 flavor texts in the files decode this way;
+  the only odd characters left are the game's own: one card's "[Main]" (not a marker, so the game shows it as text),
+  three flavor texts with a literal "\n", and five whose flavor text is a note in brackets;
+- keywords come in the card's order, each once, by the game's own names; the Legend keyword goes last with the card's
+  title ("Legend: <the title>"). 27 keyword numbers (on 143 cards) have no name in the game, which shows none of them, so
+  neither does the detail;
+- a number is shown only when it is not 0, as the card face draws it; the cost whenever the card's type has one (a
+  tactic that costs 0 says Cost 0; avatars and quests have none);
+- the type line is the card type and the traits without Light and Shadow; the slot is "Two-Hand" for an item that takes
+  both Primary and Secondary, else the slots' names.
+
+`/lon card <name or number>` prints the same in the chat, at most 16 lines. `/lon debug card <number>` prints the
+card's own properties as they are in the file, with their numbers.
+
+UNCONFIRMED, and therefore not shown (only `/lon debug card` shows the raw values): a second class (property 71234),
+the artist (71169, a number the game turns into a name from a table of its own), the loot card's game and item (1220,
+1221), and the keywords without a name.
+
+Not there yet: the card drawn as the game draws it. That would take the frame pieces in `cards.rcc`
+(`/images/card/template_<class>_<light|dark|neutral>[_ur].png` and the type, stat and text icons), the art placed in
+the frame's window, the game's Vera fonts from the same bundle, the stat numbers at their spots, and the rules text laid
+out in the frame's text box with the pictures inline (the game's layout, 0x10228c60, leaves the flavor text out when
+the text does not fit the box). None of it is needed to read a card.
 
 ## How it connects
 
@@ -78,13 +125,15 @@ The plugin only reads that folder; it never writes into it.
 | `/lon` | open the card window (above); connects when not connected. Without the plugin windows (no `ui` capability) it does what `/lon status` does |
 | `/lon status` | whether the server announced a card service; the connection; how far the collection has come in; how many cards and unopened packs and decks you have. Connects when not connected |
 | `/lon packs` | your unopened packs and decks, numbered, with their names and how many you have |
-| `/lon collection [text]` | how many cards you have, and the first ones whose name holds the text (all of them without a text) |
+| `/lon collection [text]` | how many cards you have, and the first ones whose name, keywords or rules text hold the text (all of them without a text) |
+| `/lon card <name or number>` | a card's detail in the chat (above): the exact name first, then a name that starts with the text, then one that holds it; an archetype number works too. Says how many other cards matched |
 | `/lon open <index> [count]` | open `count` (default 1, at most 4) of the product with that number in the last `/lon packs` list |
 | `/lon set client_dir <path>` | the Legends of Norrath folder, as a full path; `/lon set client_dir` alone clears it |
 | `/lon set transport auto\|relay\|tcp` | how to reach the card service (above); counts from the next connection |
 | `/lon close` | end the connection |
 | `/lon help` | list the commands |
 | `/lon debug` | diagnostics: the announcement (host, port, flags, the relay's address without any query), the transport (relay over WebSocket or raw TCP) and its last error, messages the plugin skipped, the last failure, the card data |
+| `/lon debug card <number>` | the card's own properties as the file holds them, at most 64, and its parent |
 
 Long lists are cut short with "... and N more". When the connection fails, one line says why; the plugin does not
 reconnect by itself. Type `/lon` again.
@@ -142,6 +191,7 @@ sources, `${HAILSTONE_LON_DIR}` on its include path, and `plugins/lon/` in its `
 | `lon_session` | the connection's state machine: login, collection, opening |
 | `lon_announce` | the server's announcement packet and its relay address |
 | `lon_inflate`, `lon_rcc`, `lon_carddata` | the card names and properties from the game's own files |
+| `lon_carddetail` | a card made readable: numbers, type line, keywords, rules and flavor text as paragraphs, set names |
 | `lon_collection` | a saved collection file |
 | `lon_text` | the `/lon` command line and the chat lines |
 | `lon_view` | what the card window shows: rows, cards, the collection's filtered and sorted list, counts, the status line, and a revision |
@@ -165,6 +215,7 @@ The signing key never goes into this repository or onto GitHub.
 
 ## Not there yet
 
+- The card face as the game draws it, frame and all (see "The card detail").
 - The window in the Gamepad pack.
 - Three rarities the game uses have no name in its card filter (70040, 70041, 70047); they show as "Rarity <n>".
 - The EQ account name: the client's plugin interface does not give it, so the login sends an empty user name. The

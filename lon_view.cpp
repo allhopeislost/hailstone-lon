@@ -402,7 +402,8 @@ bool passes(const CollectionEntry& e, const Filter& f, const std::string& needle
     }
     if (f.foil_only && !e.foil) return false;
     if (f.set != 0 && e.set != f.set) return false;
-    return needle.empty() || e.folded.find(needle) != std::string::npos;
+    return needle.empty() || e.folded.find(needle) != std::string::npos ||
+           e.text_folded.find(needle) != std::string::npos;
 }
 
 std::string cell_tip(const CollectionEntry& e) {
@@ -525,7 +526,11 @@ std::string type_label(const cards::CardDb& db, std::int32_t archetype) {
     return "Type " + std::to_string(value);
 }
 
-std::string set_label(std::int32_t set) { return "Set " + std::to_string(set); }
+std::string set_label(std::int32_t set) {
+    if (set == 0) return {};
+    if (const char* name = detail::set_name(set)) return name;
+    return "Set " + std::to_string(set);
+}
 
 std::vector<CollectionEntry> collection_entries(const session::Archetypes& owned, const cards::CardDb* db) {
     std::vector<CollectionEntry> out;
@@ -556,6 +561,7 @@ std::vector<CollectionEntry> collection_entries(const session::Archetypes& owned
                 e.rarity_text = rarity_label(e.rarity);
                 e.type = type_label(*db, archetype);
             }
+            e.text_folded = detail::search_text(detail::card_detail(*db, archetype));
             e.border = e.product ? Border::other : border_for(e.rarity, e.foil);
         } else {
             e.foil = cards::has_foil_digit(archetype);
@@ -750,6 +756,123 @@ bool CollectionModel::ensure(const session::Archetypes* owned, const cards::Card
     order_dirty_ = false;
     ++revision_;
     return true;
+}
+
+// --- A card's detail ---
+
+Owned owned_of(const session::Archetypes& owned, std::int32_t archetype) {
+    Owned o;
+    o.known = true;
+    const auto it = owned.find(archetype);
+    if (it == owned.end()) return o;
+    o.count = it->second.size();
+    for (const auto& [key, tradable] : it->second) {
+        if (!tradable) ++o.untradable;
+    }
+    return o;
+}
+
+DetailView detail_view(const cards::CardDb* db, std::int32_t archetype, const Owned& owned,
+                       const PictureFor& pictures) {
+    DetailView v;
+    v.archetype = archetype;
+    v.name = text::card_name(db, archetype);
+    if (owned.known) {
+        v.owned = owned.count == 0 ? std::string("You have none") : "You have " + std::to_string(owned.count);
+        if (owned.untradable > 0) v.owned += " (" + std::to_string(owned.untradable) + " not tradable)";
+    }
+    if (pictures) v.picture = pictures(archetype);
+    if (!db) {
+        v.foil = cards::has_foil_digit(archetype);
+        return v;
+    }
+    detail::CardDetail d = detail::card_detail(*db, archetype);
+    v.found = d.found;
+    if (!d.found) return v;
+    const cards::Card* card = db->find(archetype);
+    v.product = is_product(card);
+    v.loot = !v.product && text::is_loot(*db, archetype);
+    v.foil = !v.product && !v.loot && db->foil_info(archetype).foil;
+    v.rarity = v.product ? product_label(card->product) : rarity_label(d.rarity);
+    v.type_line = std::move(d.type_line);
+    v.slot = std::move(d.slot);
+    v.card_class = std::move(d.card_class);
+    v.alignment = std::move(d.alignment);
+    for (const detail::Stat& s : d.stats) {
+        std::string value = std::to_string(s.value);
+        if (s.kind == detail::StatKind::damage_bonus && s.value > 0) value = "+" + value;
+        v.stats.push_back(Fact{detail::label(s.kind), std::move(value)});
+    }
+    v.keywords = std::move(d.keywords);
+    v.rules = std::move(d.rules);
+    v.flavor = std::move(d.flavor);
+    v.set_line = set_label(d.set);
+    if (!v.set_line.empty() && d.collector_number != 0) v.set_line += " #" + std::to_string(d.collector_number);
+    return v;
+}
+
+namespace {
+
+DetailPlace place_of(std::size_t total, std::int64_t index, std::int32_t expected,
+                     const std::function<std::optional<std::int32_t>(std::size_t)>& at) {
+    DetailPlace p;
+    p.total = total;
+    if (index < 0 || static_cast<std::uint64_t>(index) >= total) return p;
+    const std::optional<std::int32_t> archetype = at(static_cast<std::size_t>(index));
+    if (archetype && (expected == 0 || *archetype == expected)) p.archetype = archetype;
+    return p;
+}
+
+} // namespace
+
+DetailPlace detail_place(std::span<const CollectionEntry> entries, std::span<const std::size_t> order,
+                         std::int64_t index, std::int32_t expected) {
+    return place_of(order.size(), index, expected, [&](std::size_t i) -> std::optional<std::int32_t> {
+        if (order[i] >= entries.size()) return std::nullopt;
+        return entries[order[i]].archetype;
+    });
+}
+
+DetailPlace detail_place(std::span<const std::int32_t> shown, std::int64_t index, std::int32_t expected) {
+    return place_of(shown.size(), index, expected,
+                    [&](std::size_t i) -> std::optional<std::int32_t> { return shown[i]; });
+}
+
+std::vector<std::string> card_lines(const DetailView& d, std::size_t others, std::size_t max_lines) {
+    std::vector<std::string> lines;
+    auto add = [&](std::string line) {
+        if (lines.size() < max_lines) lines.push_back(text::printable(line, kMaxCardLineBytes));
+    };
+    std::string head = d.name;
+    std::string about = d.rarity;
+    if (!d.set_line.empty()) about += (about.empty() ? "" : ", ") + d.set_line;
+    if (d.foil) about += about.empty() ? "foil" : ", foil";
+    if (d.loot) about += about.empty() ? "loot" : ", loot";
+    if (!about.empty()) head += " (" + about + ")";
+    add(head);
+    if (!d.found) {
+        add("  No card data for this card.");
+    } else {
+        std::string type = d.type_line;
+        if (!d.slot.empty()) type += (type.empty() ? "" : " - ") + d.slot;
+        for (const std::string* part : {&d.card_class, &d.alignment}) {
+            if (!part->empty()) type += (type.empty() ? "" : "; ") + *part;
+        }
+        if (!type.empty()) add("  " + type);
+        std::string numbers;
+        for (const Fact& f : d.stats) numbers += (numbers.empty() ? "" : ", ") + f.label + " " + f.value;
+        if (!numbers.empty()) add("  " + numbers);
+        std::string keywords;
+        for (const std::string& k : d.keywords) keywords += (keywords.empty() ? "" : ", ") + k;
+        if (!keywords.empty()) add("  Keywords: " + keywords);
+        for (const detail::Paragraph& p : d.rules) add("  " + detail::plain_text(p));
+        std::string flavor;
+        for (const detail::Paragraph& p : d.flavor) flavor += (flavor.empty() ? "" : " ") + detail::plain_text(p);
+        if (!flavor.empty()) add("  \"" + flavor + "\"");
+    }
+    if (!d.owned.empty()) add("  " + d.owned + ".");
+    if (others > 0) add("  " + std::to_string(others) + (others == 1 ? " other card matches." : " other cards match."));
+    return lines;
 }
 
 bool Model::set(View next) {

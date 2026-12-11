@@ -206,6 +206,21 @@ Command parse_command(std::string_view args) {
         c.value = std::string(rest); // (made printable and cut where it is used)
         return c;
     }
+    if (verb == "card") {
+        if (rest.empty()) return invalid("Usage: /lon card <name or number>");
+        Command c = simple(Action::card);
+        c.value = std::string(rest); // (made printable and cut where it is used)
+        return c;
+    }
+    if (verb == "debug" && !rest.empty()) {
+        auto [what, number] = split_word(rest);
+        const bool digits = !number.empty() && number.size() <= kMaxArchetypeDigits &&
+                            number.find_first_not_of("0123456789") == std::string_view::npos;
+        if (lowered(what) != "card" || !digits) return invalid("Usage: /lon debug or /lon debug card <number>");
+        Command c = simple(Action::debug_card);
+        c.value = std::string(number);
+        return c;
+    }
     if (verb == "set") return parse_set(rest);
     Action action = Action::invalid;
     if (verb == "packs") action = Action::packs;
@@ -433,12 +448,14 @@ std::vector<std::string> help_lines() {
         "/lon - the card window: your packs and the cards you opened (connects when needed)",
         "/lon status - the card service, the connection and your collection (connects when needed)",
         "/lon packs - your unopened packs and decks, numbered",
-        "/lon collection [text] - how many cards you have, and the first ones whose name has that text",
+        "/lon collection [text] - how many cards you have, and the first ones whose name, keywords or rules text "
+        "have that text",
+        "/lon card <name or number> - a card's type, numbers, keywords, rules text and flavor text",
         "/lon open <index> [count] - open that pack (count up to " + std::to_string(kMaxOpenPerCommand) + ")",
         "/lon set client_dir <path> - the Legends of Norrath folder, for card names (empty clears)",
         "/lon set transport auto|relay|tcp - how to reach the card service (auto: the relay when offered, else TCP)",
         "/lon close - end the connection",
-        "/lon debug - diagnostics",
+        "/lon debug - diagnostics; /lon debug card <number> - a card's raw properties",
     };
 }
 

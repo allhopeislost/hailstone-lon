@@ -60,6 +60,17 @@ TEST_CASE("text: parse status, packs, help, close, debug") {
     CHECK(parse_command("close").action == Action::close);
     CHECK(parse_command("debug").action == Action::debug);
     CHECK(parse_command("packs now").action == Action::invalid);
+    const Command card = parse_command("Card  Gray Wolf ");
+    CHECK(card.action == Action::card);
+    CHECK(card.value == "Gray Wolf");
+    CHECK(parse_command("card").action == Action::invalid);
+    const Command raw = parse_command("debug CARD 100005656");
+    CHECK(raw.action == Action::debug_card);
+    CHECK(raw.value == "100005656");
+    CHECK(parse_command("debug card").action == Action::invalid);
+    CHECK(parse_command("debug card wolf").action == Action::invalid);
+    CHECK(parse_command("debug card 12345678901").action == Action::invalid); // more digits than an ID has
+    CHECK(parse_command("debug cards 1").action == Action::invalid);
     const Command bad = parse_command("dance");
     CHECK(bad.action == Action::invalid);
     CHECK_FALSE(bad.error.empty());

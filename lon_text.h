@@ -20,7 +20,9 @@ namespace lon::text {
 // --- The command line ---
 // `window`: "/lon" alone, which opens the card window (and connects); `status` is "/lon status".
 // `collection`: "/lon collection [text]", `value` the text to look for (may be empty).
-enum class Action { window, status, packs, collection, open, set, help, close, debug, invalid };
+// `card`: "/lon card <name or number>", `value` what was typed (not empty). `debug_card`: "/lon debug card <number>",
+// `value` the number's digits (at most kMaxArchetypeDigits).
+enum class Action { window, status, packs, collection, card, open, set, help, close, debug, debug_card, invalid };
 
 struct Command {
     Action action = Action::invalid;
@@ -64,6 +66,8 @@ inline constexpr std::string_view kRelayNeedsWebSocket =
 inline constexpr std::size_t kMaxPathBytes = 4096;
 // Digits accepted in an index or count; more is refused rather than overflowing.
 inline constexpr std::size_t kMaxNumberDigits = 6;
+// An archetype number (a positive 32-bit value has at most 10 digits).
+inline constexpr std::size_t kMaxArchetypeDigits = 10;
 
 // `args` is what followed "/lon" (may be empty). Sub-commands ignore letter case.
 Command parse_command(std::string_view args);

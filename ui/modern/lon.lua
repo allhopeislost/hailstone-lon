@@ -8,6 +8,9 @@
 --   view()           the whole view, asked for only when rev moved
 --   act(name, a, b)  open / again / connect / close / tab / filter / clear
 --   cells(offset, count, pictures, anchor)   a window of the Collection's list (never the whole list)
+--   detail(list, index, expected)  one card of a grid's list ("collection" or "last", 0-based place), when a card
+--                    is clicked or stepped to, again while its picture is being written and when the list moved;
+--                    `expected` is the card clicked or shown (0 after a step), and none comes back when another is there
 -- A call to the plugin draws the window on the next HUD refresh too (the client cannot tell what the plugin's answer
 -- depends on), so the window asks only when it has to: closed, only when ui.StateRevision moved (every command does,
 -- /lon among them); open, at most every POLL seconds and when ui.StateRevision moved, and in between it is kept
@@ -17,6 +20,7 @@
 local API = hs.UI
 local hud = dofile("lib/hud.lua")
 local K = dofile("lib/dialogs_kit.lua")
+local stml = dofile("lib/stml.lua")
 local T = hud.T
 local C = T.color
 
@@ -109,9 +113,12 @@ local RARITY_ITEMS = { { "all", "All rarities" }, { "common", "Common" }, { "unc
 local SORT_ITEMS = { { "set", "By set and number" }, { "name", "By name" }, { "rarity", "By rarity" },
   { "count", "By count" } }
 
--- A whole number of at least `low` from the plugin, else the fallback.
-local function count(x, low, fallback)
-  if math.type(x) == "integer" and x >= low then return x end
+-- The most of each grid number the window takes from the plugin (lon_view.h sends 5, 1, 60, 9); past it, the fallback.
+local MAX_COLUMNS, MAX_MARGIN_ROWS, MAX_WINDOW_CELLS, MAX_VISIBLE_ROWS = 12, 4, 240, 40
+
+-- A whole number from `low` to `high` from the plugin, else the fallback.
+local function count(x, low, high, fallback)
+  if math.type(x) == "integer" and x >= low and x <= high then return x end
   return fallback
 end
 
@@ -119,11 +126,11 @@ end
 -- mismatch can only make the grid shorter, never the ask larger than one answer.
 local function takeGrid(g)
   g = type(g) == "table" and g or {}
-  columns = count(g.columns, 1, FALLBACK_COLUMNS)
-  marginRows = count(g.margin_rows, 0, FALLBACK_MARGIN_ROWS)
-  maxWindowCells = count(g.max_window_cells, columns, FALLBACK_WINDOW_CELLS)
+  columns = count(g.columns, 1, MAX_COLUMNS, FALLBACK_COLUMNS)
+  marginRows = count(g.margin_rows, 0, MAX_MARGIN_ROWS, FALLBACK_MARGIN_ROWS)
+  maxWindowCells = count(g.max_window_cells, columns, MAX_WINDOW_CELLS, FALLBACK_WINDOW_CELLS)
   local derived = maxWindowCells // columns - 1 - 2 * marginRows
-  maxVisibleRows = math.max(1, math.min(count(g.max_visible_rows, 1, FALLBACK_VISIBLE_ROWS), derived))
+  maxVisibleRows = math.max(1, math.min(count(g.max_visible_rows, 1, MAX_VISIBLE_ROWS, FALLBACK_VISIBLE_ROWS), derived))
 end
 
 local function ask(open)
@@ -161,7 +168,11 @@ local function ask(open)
   showNotice = v.notice ~= "" and v.notice ~= v.status
   collectionLabel = "Collection (" .. (v.owned_kinds or 0) .. ")###collection"
   setItems = { { 0, "All sets" } }
-  for _, set in ipairs(v.sets or {}) do setItems[#setItems + 1] = { set, "Set " .. set } end
+  for _, set in ipairs(v.sets or {}) do
+    if type(set) == "table" and math.type(set.id) == "integer" then
+      setItems[#setItems + 1] = { set.id, set.name or ("Set " .. set.id) }
+    end
+  end
   if searchText == nil and v.filter then searchText = v.filter.search end
 end
 
@@ -247,7 +258,243 @@ local function drawCard(c, x0, y0, cw, ch, s, budget)
   T.Text(ax0 + 2 * s, ay1 + 2 * s, c.fit, C.text, T.font.small)
   if c.rarity ~= "" then T.Text(ax0 + 2 * s, ay1 + (2 + NAME_H) * s, c.rarity, C.muted, T.font.tiny) end
   if hovered then ui.SetTooltip(c.tip) end
-  return budget
+  return budget, hovered and ui.IsMouseClicked(ui.Mouse.Left)
+end
+
+-- The card detail ------------------------------------------------------------------------------------------------
+-- A click on a card in the Last opened or Collection grid shows that card over the grid, in the tab it came from
+-- (as the Modern pack shows an item's or a spell's details in a card of their own over what was clicked): the
+-- picture larger, the name, type line, numbers, keywords, rules text and flavor text, set, number and rarity, and how
+-- many you have. Previous / Next (or the arrow keys) step through the grid's list as it is sorted; Close or Esc goes
+-- back to the grid. Its text is made into coloured pieces once per answer; lib/stml.lua keeps each paragraph's wrap
+-- until the width changes.
+local DETAIL_ART_W = 260        -- design pixels: the picture's side at most
+local DETAIL_ART_SHARE = 0.42   -- of the detail's width at most
+local DETAIL_GAP = 12           -- between the picture and the text beside it
+local DETAIL_STAT_W = 110       -- a number's label column
+local DETAIL_BUTTON_W = 100
+local DETAIL_PARAGRAPH_GAP = 4
+local FOCUS_ROOT_AND_CHILDREN = 3 -- ui.IsWindowFocused flags: this window or one of its children
+local SPAN_COLORS = { plain = "text", bold = "heading", marker = "gold" }
+local FLAVOR_COLORS = { plain = "muted", bold = "muted", marker = "gold" }
+local detail = nil -- { list, index, expect, asked, listRev, nextAsk, data }
+
+-- `id`: the clicked card, which the plugin checks is still at that place (0: any card).
+local function openDetail(list, index, id)
+  if math.type(index) ~= "integer" or index < 0 then return end
+  detail = { list = list, index = index, expect = math.type(id) == "integer" and id or 0, asked = nil,
+    listRev = nil, nextAsk = 0, data = nil }
+  ui.RedrawIn(0)
+end
+
+local function closeDetail()
+  detail = nil
+  ui.RedrawIn(0)
+end
+
+local function stepDetail(delta)
+  local d = detail
+  local total = d.data and d.data.total or 0
+  local to = d.index + delta
+  if to >= 0 and to < total then
+    d.index = to
+    d.expect = 0 -- whichever card is at the new place
+    ui.RedrawIn(0)
+  end
+end
+
+-- A paragraph's spans as stml segments { text, colour }.
+local function segments(paragraph, colors)
+  local out = {}
+  if type(paragraph) ~= "table" then return out end
+  for _, span in ipairs(paragraph) do
+    if type(span) == "table" and type(span.text) == "string" then
+      out[#out + 1] = { span.text, C[colors[span.kind] or "text"] or C.text }
+    end
+  end
+  return out
+end
+
+local function paragraphs(list, colors)
+  local out = {}
+  for _, p in ipairs(type(list) == "table" and list or {}) do
+    local segs = segments(p, colors)
+    if #segs > 0 then out[#out + 1] = segs end
+  end
+  return out
+end
+
+-- `part` added to `list` when it is a non-empty string.
+local function addPart(list, part)
+  if type(part) == "string" and part ~= "" then list[#list + 1] = part end
+end
+
+-- What is drawn, made once per answer.
+local function takeDetail(r)
+  local d = { id = r.id, total = math.type(r.total) == "integer" and r.total or 0, art = r.art or "",
+    pending = r.pending == true, name = r.name or "", typeLine = r.type_line or "" }
+  d.where = (detail.index + 1) .. " of " .. d.total
+  local sub = {}
+  addPart(sub, r.slot)
+  addPart(sub, r.class)
+  addPart(sub, r.alignment)
+  d.subLine = #sub > 0 and table.concat(sub, "  -  ") or nil
+  d.stats = {}
+  for _, f in ipairs(type(r.stats) == "table" and r.stats or {}) do
+    if type(f) == "table" then d.stats[#d.stats + 1] = { f.label or "", f.value or "" } end
+  end
+  local about = {}
+  addPart(about, r.set_line)
+  addPart(about, r.rarity)
+  if r.foil then addPart(about, "Foil") end
+  if r.loot then addPart(about, "Loot") end
+  d.about = #about > 0 and table.concat(about, ", ") or nil
+  d.owned = (r.owned or "") ~= "" and r.owned or nil
+  d.unknown = not r.known and "No card data for this card." or nil
+  local kw = {}
+  for i, k in ipairs(type(r.keywords) == "table" and r.keywords or {}) do
+    if i > 1 then kw[#kw + 1] = { ", ", C.text } end
+    kw[#kw + 1] = { tostring(k), C.link }
+  end
+  d.keywords = #kw > 0 and kw or nil
+  d.rules = paragraphs(r.rules, SPAN_COLORS)
+  d.flavor = paragraphs(r.flavor, FLAVOR_COLORS)
+  return d
+end
+
+local function askDetail(listRev, now)
+  plugin = plugin or hs.Plugin(PLUGIN)
+  if not plugin then return end
+  local d = detail
+  local r = plugin.detail(d.list, d.index, d.expect)
+  -- (asked, even when no answer came: a failed call is tried again after POLL, not on every draw)
+  d.nextAsk = now + POLL
+  d.asked, d.listRev = d.index, listRev
+  if type(r) ~= "table" then return end
+  -- no longer in the list, or another card at its place (the list was built again): back to the grid
+  if not r.found then
+    closeDetail()
+    return
+  end
+  d.expect = r.id
+  d.data = takeDetail(r)
+end
+
+-- `x` on the line the cursor is on (the text beside the picture starts at the same x on every line).
+local function atX(x)
+  local _, y = ui.GetCursorScreenPos()
+  ui.SetCursorScreenPos(x, y)
+end
+
+local function drawDetail(v, x, w, s)
+  local now = ui.Clock()
+  local listRev = detail.list == "collection" and v.collection_revision or v.tab_serial
+  if detail.asked ~= detail.index or detail.listRev ~= listRev
+      or ((not detail.data or detail.data.pending) and now >= detail.nextAsk) then
+    askDetail(listRev, now)
+    if not detail then return end
+  end
+  local d = detail.data
+  if not d then
+    colored(C.faint, "...")
+    ui.RedrawIn(math.max(0, detail.nextAsk - now)) -- (no answer yet: asked again after POLL)
+    return
+  end
+  if d.pending then ui.RedrawIn(math.max(0, detail.nextAsk - now)) end
+
+  -- the bar: previous, next, where in the list, close
+  local wx = ui.GetWindowPos()
+  local bh = K.ButtonH(s)
+  local bw = DETAIL_BUTTON_W * s
+  ui.BeginDisabled(detail.index <= 0)
+  if ui.Button("< Previous##londetail", bw, bh) then stepDetail(-1) end
+  ui.EndDisabled()
+  ui.SameLine()
+  ui.BeginDisabled(detail.index + 1 >= d.total)
+  if ui.Button("Next >##londetail", bw, bh) then stepDetail(1) end
+  ui.EndDisabled()
+  ui.SameLine()
+  colored(C.muted, d.where)
+  ui.SameLine(x - wx + w - bw)
+  if ui.Button("Close##londetail", bw, bh) then
+    closeDetail()
+    return
+  end
+  if ui.IsWindowFocused(FOCUS_ROOT_AND_CHILDREN) and not ui.GetIO().typing then
+    if ui.IsKeyPressed(ui.Key.Escape) then
+      closeDetail()
+      return
+    end
+    if ui.IsKeyPressed(ui.Key.LeftArrow) then stepDetail(-1)
+    elseif ui.IsKeyPressed(ui.Key.RightArrow) then stepDetail(1) end
+  end
+  ui.Dummy(0, 2 * s)
+
+  -- the card, scrolling inside the window
+  local _, availH = ui.GetContentRegionAvail()
+  if not ui.BeginChild("##londetail", w, availH, false) then
+    ui.EndChild()
+    return
+  end
+  local innerW = ui.GetContentRegionAvail()
+  local bx, by = ui.GetCursorScreenPos()
+  local cwx = ui.GetWindowPos()
+  local side = math.floor(math.min(DETAIL_ART_W * s, innerW * DETAIL_ART_SHARE))
+  local inset = C.inset
+  ui.DrawRectFilled(bx, by, bx + side, by + side, inset[1], inset[2], inset[3], 0.9, 5 * s)
+  local tex = picture(d.art, NEW_IMAGES_PER_DRAW)
+  if tex then
+    ui.DrawImage(tex, bx, by, bx + side, by + side, 0, 0, 1, 1, 1, 1, 1, 1)
+  elseif d.pending then
+    T.Text(bx + side / 2, by + side / 2 - 7 * s, "...", C.faint, T.font.small, "center")
+  end
+
+  -- beside the picture: the name, the type line, the numbers, set and rarity, how many you have
+  local hx = bx + side + DETAIL_GAP * s
+  ui.SetCursorScreenPos(hx, by)
+  ui.PushTextWrapPos(bx + innerW - cwx)
+  ui.PushFont(T.font.large)
+  colored(C.heading, d.name)
+  ui.PopFont()
+  if d.typeLine ~= "" then atX(hx); colored(C.text, d.typeLine) end
+  if d.subLine then atX(hx); colored(C.muted, d.subLine) end
+  if d.unknown then atX(hx); colored(C.faint, d.unknown) end
+  if #d.stats > 0 then
+    atX(hx)
+    ui.Dummy(0, 2 * s)
+    for _, f in ipairs(d.stats) do
+      atX(hx)
+      colored(C.muted, f[1])
+      ui.SameLine(hx - cwx + DETAIL_STAT_W * s)
+      colored(C.text, f[2])
+    end
+  end
+  if d.about then atX(hx); ui.Dummy(0, 2 * s); atX(hx); colored(C.muted, d.about) end
+  if d.owned then atX(hx); colored(C.muted, d.owned) end
+  ui.PopTextWrapPos()
+
+  -- under both: the keywords, the rules text and the flavor text, the width of the detail
+  local _, hy = ui.GetCursorScreenPos()
+  ui.SetCursorScreenPos(bx, math.max(by + side, hy) + DETAIL_GAP * s)
+  ui.Dummy(0, 0)
+  local key = stml.FontKey()
+  local gap = DETAIL_PARAGRAPH_GAP * s
+  if d.keywords then
+    stml.DrawLine(d.keywords, innerW, nil, key)
+    ui.Dummy(0, gap)
+  end
+  for _, p in ipairs(d.rules) do
+    stml.DrawLine(p, innerW, nil, key)
+    ui.Dummy(0, gap)
+  end
+  if #d.flavor > 0 then
+    ui.Dummy(0, gap)
+    for _, p in ipairs(d.flavor) do
+      stml.DrawLine(p, innerW, nil, key)
+      ui.Dummy(0, gap)
+    end
+  end
+  ui.EndChild()
 end
 
 -- A card's width and height when the cards share `inner` pixels of width.
@@ -313,7 +560,9 @@ local function drawGrid(v, w, availH, s)
       local i = row * columns + col + 1
       local c = v.cards[i]
       if c then
-        budget = drawCard(c, cx + inset + col * (cw + gap), cy + inset + row * (ch + gap), cw, ch, s, budget)
+        local clicked
+        budget, clicked = drawCard(c, cx + inset + col * (cw + gap), cy + inset + row * (ch + gap), cw, ch, s, budget)
+        if clicked then openDetail("last", i - 1, c.id) end
       end
     end
   end
@@ -497,7 +746,9 @@ local function drawCollectionGrid(v, w, s)
         local x0, y0 = cx + pad + k * (cw + gap), cy + pad + row * step
         local c = colByIndex[i]
         if c then
-          budget = drawCard(c, x0, y0, cw, ch, s, budget)
+          local clicked
+          budget, clicked = drawCard(c, x0, y0, cw, ch, s, budget)
+          if clicked then openDetail("collection", c.index, c.id) end
           if not firstCell then firstCell = c end
         else
           ui.DrawRectFilled(x0, y0, x0 + cw, y0 + ch, inset[1], inset[2], inset[3], 0.6, 5 * s)
@@ -616,7 +867,9 @@ local function body(x, y, w, h, s)
     act("tab", current)
   end
   ui.Dummy(0, 2 * s)
-  if current == "last" then drawLast(v, x, w, s)
+  if detail and detail.list ~= current then detail = nil end
+  if detail then drawDetail(v, x, w, s)
+  elseif current == "last" then drawLast(v, x, w, s)
   elseif current == "collection" then drawCollection(v, w, s)
   else drawPacks(v, s) end
 end

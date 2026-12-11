@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "lon_carddata.h"
+#include "lon_carddetail.h"
 #include "lon_session.h"
 #include "lon_text.h"
 
@@ -177,7 +178,7 @@ inline constexpr std::size_t kMaxVisibleGridRows = kMaxWindowCells / kGridColumn
 static_assert((kMaxVisibleGridRows + 1 + 2 * kGridMarginRows) * kGridColumns <= kMaxWindowCells);
 
 struct Filter {
-    std::string search;                   // search_text: a part of the name, any letter case
+    std::string search;                   // search_text: a part of the name, a keyword or the rules text, any case
     KindFilter kind = KindFilter::all;
     RarityFilter rarity = RarityFilter::all;
     bool foil_only = false;
@@ -197,6 +198,7 @@ struct CollectionEntry {
     std::int32_t archetype = 0;
     std::string name;        // printable
     std::string folded;      // the name in lower case (ASCII letters), for the search
+    std::string text_folded; // the keywords and the rules text in lower case (detail::search_text), for the search
     std::int32_t set = 0;
     std::int32_t number = 0; // collector number
     std::int32_t rarity = 0;
@@ -217,7 +219,8 @@ std::vector<CollectionEntry> collection_entries(const session::Archetypes& owned
 // "Quest" 70063, 100004294 "Unit" 70064, 100004295 "Tactic" 70065. So the name is that of the nearest ancestor
 // holding the card's value; "" without a type, "Type <n>" when no ancestor holds it.
 std::string type_label(const cards::CardDb& db, std::int32_t archetype);
-// "Set <n>": the card data gives no set names (no record names a set), so none are made up.
+// The set's name as the game's set filter shows it (lon_carddetail.h, set_name): "Oathbound" ... "Debt of the
+// Ratonga"; "Set <n>" for a number the game does not name; "" for 0.
 std::string set_label(std::int32_t set);
 
 // The entries' positions that pass the filter, in the filter's sort; ties end on the archetype number, so the order
@@ -304,6 +307,69 @@ private:
     bool order_dirty_ = true;
     std::uint64_t revision_ = 0;
 };
+
+// --- A card's detail (the window's, over the grid; and /lon card's chat lines) ---
+// Built from detail::card_detail (lon_carddetail.h) when the window asks for one card, never per frame.
+struct Owned {
+    bool known = false; // the collection is there to count from
+    std::size_t count = 0;
+    std::size_t untradable = 0;
+    bool operator==(const Owned&) const = default;
+};
+Owned owned_of(const session::Archetypes& owned, std::int32_t archetype);
+
+struct Fact {
+    std::string label; // "Cost", "Attack", "Defense", "Damage bonus", "Health", "Level"
+    std::string value; // "3"; a damage bonus with its sign as the card shows it ("+1")
+    bool operator==(const Fact&) const = default;
+};
+
+struct DetailView {
+    bool found = false;         // card data holds the card; else only the name ("archetype N") and the counts
+    std::int32_t archetype = 0;
+    std::size_t index = 0;      // its place in the list it was opened from (0-based)
+    std::size_t total = 0;      // that list's length
+    std::string name;
+    std::string type_line;      // "Unit, Orc, Undead"
+    std::string slot;           // "Two-Hand", ""
+    std::string card_class;     // "Fighter", ""
+    std::string alignment;      // "Light", "Shadow", ""
+    std::vector<Fact> stats;
+    std::vector<std::string> keywords;
+    std::vector<detail::Paragraph> rules;
+    std::vector<detail::Paragraph> flavor;
+    std::string set_line;       // "Oathbound #302", "Set 16 #4", "" without a set
+    std::string rarity;         // rarity_label, or the product's kind ("Pack")
+    bool foil = false;
+    bool loot = false;
+    bool product = false;
+    std::string owned;          // "You have 3 (1 not tradable)", "You have none", "" when not known
+    Picture picture;
+    bool operator==(const DetailView&) const = default;
+};
+DetailView detail_view(const cards::CardDb* db, std::int32_t archetype, const Owned& owned,
+                       const PictureFor& pictures);
+
+// The card the window's detail(list, index, expected) asks for: the list's card at `index` (0-based), or none when
+// the index is outside the list or when `expected` (not 0: the card the window clicked or shows) is not the card
+// there now (the list was built again under it). `total`: the list's length either way.
+struct DetailPlace {
+    std::optional<std::int32_t> archetype;
+    std::size_t total = 0;
+    bool operator==(const DetailPlace&) const = default;
+};
+// The Collection's list: `order` into `entries`.
+DetailPlace detail_place(std::span<const CollectionEntry> entries, std::span<const std::size_t> order,
+                         std::int64_t index, std::int32_t expected);
+// The Last opened grid's cards.
+DetailPlace detail_place(std::span<const std::int32_t> shown, std::int64_t index, std::int32_t expected);
+
+// /lon card: the name and its rarity, set and number; the type line and slot; the numbers; the keywords; the rules
+// paragraphs; the flavor; what you have; how many other cards matched. At most `max_lines`, each cut to
+// kMaxCardLineBytes.
+inline constexpr std::size_t kMaxCardLines = 16;
+inline constexpr std::size_t kMaxCardLineBytes = 400;
+std::vector<std::string> card_lines(const DetailView& d, std::size_t others, std::size_t max_lines = kMaxCardLines);
 
 // --- The notice line (under the status: what the last action reported) ---
 // A progress notice goes once what it announced came or failed: "Connecting..." while the connection is being made

@@ -125,7 +125,9 @@ TEST_CASE("collection: names of filters, sorts and keys") {
     CHECK(search_text("a\tb") == "a?b");
     CHECK(search_text(std::string(kMaxSearchBytes + 10, 'x')).size() == kMaxSearchBytes);
     CHECK(search_text("   ").empty());
-    CHECK(set_label(3) == "Set 3");
+    CHECK(set_label(3) == "Inquisitor"); // the game's set filter names sets 1 to 15
+    CHECK(set_label(16) == "Set 16");
+    CHECK(set_label(0).empty());
 
     Filter f;
     CHECK_FALSE(f.narrows());
@@ -309,8 +311,8 @@ TEST_CASE("collection: windows of the order") {
     CHECK(w[1].archetype == kWolf);
     CHECK(w[1].count_label == "x3");
     CHECK(w[0].count_label.empty());
-    CHECK(w[1].tip == "Gray Wolf\nSet 1 #10, Common, Unit\nOwned: 3 (1 not tradable)");
-    CHECK(w[2].tip == "Gray Wolf\nSet 1 #10, Common, Unit, foil\nOwned: 1");
+    CHECK(w[1].tip == "Gray Wolf\nOathbound #10, Common, Unit\nOwned: 3 (1 not tradable)");
+    CHECK(w[2].tip == "Gray Wolf\nOathbound #10, Common, Unit, foil\nOwned: 1");
     CHECK(w[1].picture.path == "cache/3001.jpg");
     CHECK(asked == std::vector<std::int32_t>{kFippy, kWolf, kFoilWolf}); // only these
 

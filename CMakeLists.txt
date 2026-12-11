@@ -41,13 +41,14 @@ endif()
 
 set(HAILSTONE_LON_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 set(HAILSTONE_LON_LOGIC)
-foreach(f lon_wire lon_collection lon_messages lon_inflate lon_rcc lon_carddata lon_session lon_announce lon_text
-          lon_view lon_artcache)
+foreach(f lon_wire lon_collection lon_messages lon_inflate lon_rcc lon_carddata lon_carddetail lon_session
+          lon_announce lon_text lon_view lon_artcache)
   list(APPEND HAILSTONE_LON_LOGIC ${HAILSTONE_LON_DIR}/${f}.cpp)
 endforeach()
 set(HAILSTONE_LON_TESTS)
-foreach(f lon_wire_test lon_collection_test lon_messages_test lon_rcc_test lon_carddata_test lon_session_test
-          lon_fake_server lon_announce_test lon_text_test lon_view_test lon_artcache_test lon_collection_view_test)
+foreach(f lon_wire_test lon_collection_test lon_messages_test lon_rcc_test lon_carddata_test lon_carddetail_test
+          lon_session_test lon_fake_server lon_announce_test lon_text_test lon_view_test lon_artcache_test
+          lon_collection_view_test lon_detail_view_test)
   list(APPEND HAILSTONE_LON_TESTS ${HAILSTONE_LON_DIR}/tests/${f}.cpp)
 endforeach()
 

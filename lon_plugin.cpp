@@ -29,6 +29,7 @@ HAILSTONE_PLUGIN
 #include "lon_announce.h"
 #include "lon_artcache.h"
 #include "lon_carddata.h"
+#include "lon_carddetail.h"
 #include "lon_rcc.h"
 #include "lon_session.h"
 #include "lon_text.h"
@@ -64,6 +65,7 @@ constexpr const char* kUiRevision = "rev";
 constexpr const char* kUiView = "view";
 constexpr const char* kUiAction = "act";
 constexpr const char* kUiCells = "cells";
+constexpr const char* kUiDetail = "detail";
 constexpr std::size_t kMaxActionNameBytes = 32;
 // A Lua number given as a float is taken as a whole number only up to here (below 2^53, where doubles stop holding
 // every whole number); past it the argument counts as missing.
@@ -249,7 +251,7 @@ public:
         RemoveCommand(kCommandName);
         // (every name: one added while another was refused is removed too; removing one never added does nothing)
         if (ui_functions_available()) {
-            for (const char* name : {kUiRevision, kUiView, kUiAction, kUiCells})
+            for (const char* name : {kUiRevision, kUiView, kUiAction, kUiCells, kUiDetail})
                 host->remove_ui_function(host->host, name);
         }
         session_.close();
@@ -319,6 +321,7 @@ private:
         case lon::text::Action::status: status(); return;
         case lon::text::Action::packs: packs(); return;
         case lon::text::Action::collection: collection(c.value); return;
+        case lon::text::Action::card: card(c.value); return;
         case lon::text::Action::open: open(c.index, c.count); return;
         case lon::text::Action::set:
             if (c.key == lon::text::kKeyTransport) set_transport(c.value);
@@ -327,6 +330,7 @@ private:
         case lon::text::Action::help: chat_lines(lon::text::help_lines()); return;
         case lon::text::Action::close: close(); return;
         case lon::text::Action::debug: debug(); return;
+        case lon::text::Action::debug_card: debug_card(c.value); return;
         case lon::text::Action::invalid: chat(c.error); return;
         }
     }
@@ -604,6 +608,49 @@ private:
         chat_lines(lon::text::debug_lines(f));
     }
 
+    // /lon card <name or number>: the best match's detail in the chat (lon_view card_lines).
+    void card(const std::string& query) {
+        ensure_cards();
+        if (!cards_) {
+            chat("A card's text needs card data: " + cards_state_);
+            return;
+        }
+        const lon::detail::Match m = lon::detail::find_card(*cards_, query);
+        if (!m.archetype) {
+            chat("No card has \"" + lon::text::printable(query, lon::detail::kMaxQueryBytes) + "\" in its name.");
+            return;
+        }
+        const lon::view::DetailView d = lon::view::detail_view(cards(), *m.archetype, owned(*m.archetype), {});
+        chat_lines(lon::view::card_lines(d, m.others));
+    }
+
+    // /lon debug card <number>: the record's own properties as they are (lon_carddetail property_lines).
+    void debug_card(const std::string& number) {
+        ensure_cards();
+        if (!cards_) {
+            chat("Card data: " + cards_state_);
+            return;
+        }
+        std::int64_t id = 0;
+        for (const char c : number) id = id * 10 + (c - '0'); // (digits only, at most 10: parse_command)
+        if (id <= 0 || id > std::numeric_limits<std::int32_t>::max()) {
+            chat("No card " + number + ".");
+            return;
+        }
+        const std::vector<std::string> lines = lon::detail::property_lines(*cards_, static_cast<std::int32_t>(id));
+        if (lines.empty()) {
+            chat("No card " + number + ".");
+            return;
+        }
+        chat_lines(lines);
+    }
+
+    // How many of a card the collection holds; not known before it is there.
+    lon::view::Owned owned(std::int32_t archetype) const {
+        if (!ready()) return {};
+        return lon::view::owned_of(session_.collection().archetypes(), archetype);
+    }
+
     // --- Session events ---
 
     void on_event(const lon::session::Event& e) {
@@ -651,7 +698,8 @@ private:
 
     // --- The card window (ui/modern/lon.lua) ---
     //
-    // The window calls these functions through hs.Plugin("lon") (and cells(), under "Collection tab" below):
+    // The window calls these functions through hs.Plugin("lon") (and cells() and detail(), under "Collection tab"
+    // below):
     //   rev(open)               the view's revision (moves only when the content changed); `open`: the window is up,
     //                           so the grid's pictures may be asked for
     //   view()                  the whole view, as a table (only when rev moved)
@@ -675,6 +723,7 @@ private:
         ok = host->add_ui_function(host->host, kUiView, &Lon::ui_view, this) != 0 && ok;
         ok = host->add_ui_function(host->host, kUiAction, &Lon::ui_action, this) != 0 && ok;
         ok = host->add_ui_function(host->host, kUiCells, &Lon::ui_cells, this) != 0 && ok;
+        ok = host->add_ui_function(host->host, kUiDetail, &Lon::ui_detail, this) != 0 && ok;
         // Refused (a server that withholds `ui`): /lon falls back to the text of /lon status.
         window_ = ok;
         if (!ok) log_line(kLogWarning, "lon: could not add the card window's functions; /lon shows text only");
@@ -864,6 +913,106 @@ private:
         o.end();
     }
 
+    // detail(list, index, expected): one card of a grid's list ("collection": the Collection's order as it is now;
+    // "last": the Last opened grid), at its 0-based place, as lon_view's DetailView; asked when a card is clicked or
+    // stepped to, again while its picture is being written and when the list moved. `expected` (0: any) is the card
+    // the window clicked or shows: `found` is false, and `total` the list's length, when another card is at that place
+    // or the place is not in the list (lon_view detail_place).
+    static int ui_detail(void* user, const HailstoneArgs* args, HailstoneOut* out) noexcept {
+        try {
+            static_cast<Lon*>(user)->write_detail(args, Out(out));
+            return 1;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    void write_detail(const HailstoneArgs* args, Out o) {
+        const std::string list = arg_text(args, 0, kMaxActionNameBytes);
+        const std::int64_t index = arg_int(args, 1).value_or(-1);
+        const std::int64_t want = arg_int(args, 2).value_or(0);
+        const std::int32_t expected =
+            want > 0 && want <= std::numeric_limits<std::int32_t>::max() ? static_cast<std::int32_t>(want) : 0;
+        lon::view::DetailPlace place;
+        if (list == lon::view::to_string(lon::view::Tab::collection)) {
+            ensure_collection();
+            place = lon::view::detail_place(collection_.entries(), collection_.order(), index, expected);
+        } else if (list == lon::view::to_string(lon::view::Tab::last_opened) && delivery_) {
+            place = lon::view::detail_place(delivery_->shown, index, expected);
+        }
+        const std::optional<std::int32_t> archetype = place.archetype;
+        const std::size_t total = place.total;
+        lon::view::DetailView d;
+        if (archetype) {
+            lon::view::PictureFor picture_for;
+            if (art_) {
+                picture_for = [this](std::int32_t a) {
+                    const lon::art::Cache::Picture p = art_->request(a);
+                    lon::view::Picture pic;
+                    if (p.state == lon::art::Cache::State::ready) pic.path = p.path;
+                    pic.pending = p.state == lon::art::Cache::State::pending;
+                    return pic;
+                };
+            }
+            ensure_cards();
+            d = lon::view::detail_view(cards(), *archetype, owned(*archetype), picture_for);
+            d.index = static_cast<std::size_t>(index);
+        }
+        d.total = total;
+        o.table();
+        o.field("found", archetype.has_value());
+        o.field("known", d.found);
+        o.field("index", d.index);
+        o.field("total", d.total);
+        o.field("id", d.archetype);
+        o.field("name", d.name);
+        o.field("type_line", d.type_line);
+        o.field("slot", d.slot);
+        o.field("class", d.card_class);
+        o.field("alignment", d.alignment);
+        o.key("stats");
+        o.array();
+        for (const lon::view::Fact& f : d.stats) {
+            o.table();
+            o.field("label", f.label);
+            o.field("value", f.value);
+            o.end();
+        }
+        o.end();
+        o.key("keywords");
+        o.array();
+        for (const std::string& k : d.keywords) o.value(k);
+        o.end();
+        write_paragraphs(o, "rules", d.rules);
+        write_paragraphs(o, "flavor", d.flavor);
+        o.field("set_line", d.set_line);
+        o.field("rarity", d.rarity);
+        o.field("foil", d.foil);
+        o.field("loot", d.loot);
+        o.field("product", d.product);
+        o.field("owned", d.owned);
+        o.field("art", d.picture.path);
+        o.field("pending", d.picture.pending);
+        o.end();
+    }
+
+    // Paragraphs as an array of arrays of { kind = "plain" | "bold" | "marker", text }.
+    static void write_paragraphs(Out& o, const char* key, const std::vector<lon::detail::Paragraph>& paragraphs) {
+        o.key(key);
+        o.array();
+        for (const lon::detail::Paragraph& p : paragraphs) {
+            o.array();
+            for (const lon::detail::Span& span : p.spans) {
+                o.table();
+                o.field("kind", lon::detail::to_string(span.kind));
+                o.field("text", span.text);
+                o.end();
+            }
+            o.end();
+        }
+        o.end();
+    }
+
     // "Open another": one more of the newest delivery's product, through the same path as /lon open.
     void open_another() {
         if (!delivery_ || !delivery_->product) return;
@@ -1002,7 +1151,12 @@ private:
         o.end();
         o.key("sets");
         o.array();
-        for (const std::int32_t set : v.sets) o.value(static_cast<std::int64_t>(set));
+        for (const std::int32_t set : v.sets) {
+            o.table();
+            o.field("id", set);
+            o.field("name", lon::view::set_label(set));
+            o.end();
+        }
         o.end();
         o.key("cards");
         o.array();
