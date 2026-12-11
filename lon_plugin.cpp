@@ -1150,6 +1150,7 @@ private:
         o.field("can_redeem", d.can_redeem);
         o.field("redeem_tradable", d.redeem_tradable);
         o.field("redeem_note", d.redeem_note);
+        o.field("held", d.held);
         o.key("redeem_confirm");
         o.array();
         for (const std::string& line : d.redeem_confirm) o.value(line);

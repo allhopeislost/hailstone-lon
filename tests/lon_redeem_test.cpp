@@ -129,7 +129,9 @@ TEST_CASE("redeem: the physical and choice keys refuse whatever their value's ty
             INFO("key " << key << ", set value " << i);
             cards::CardDb db = make_db();
             cards::CardRecord r = record(kEqLoot, "Example Lantern", kItemGrant);
-            r.properties[key] = set_values[i];
+            // (copy-constructed in place: copy-assigning a variant that holds a string or a list made GCC warn
+            // -Wfree-nonheap-object inside libstdc++; the record has no such key yet, so emplace inserts)
+            REQUIRE(r.properties.emplace(key, set_values[i]).second);
             db.add(r);
             CHECK(verdict(db, kEqLoot) == refused);
         }
@@ -137,7 +139,7 @@ TEST_CASE("redeem: the physical and choice keys refuse whatever their value's ty
             INFO("key " << key << ", unset value " << i);
             cards::CardDb db = make_db();
             cards::CardRecord r = record(kEqLoot, "Example Lantern", kItemGrant);
-            r.properties[key] = unset_values[i];
+            REQUIRE(r.properties.emplace(key, unset_values[i]).second);
             db.add(r);
             CHECK(verdict(db, kEqLoot) == Verdict::offer);
         }
@@ -147,7 +149,7 @@ TEST_CASE("redeem: the physical and choice keys refuse whatever their value's ty
         cards::CardRecord parent = record(kItemGrant, "Grant Parent", 0);
         parent.properties[cards::kKeyProductType] = kProductLootCard;
         parent.properties[cards::kKeyLootGame] = kGameEverQuest;
-        parent.properties[key] = cards::Value{true};
+        REQUIRE(parent.properties.emplace(key, true).second);
         db.add(parent);
         CHECK(verdict(db, kEqLoot) == refused);
     }
@@ -306,7 +308,13 @@ TEST_CASE("redeem: a held card says why and for how long") {
     CHECK_FALSE(held.can_redeem);
     CHECK(held.redeem_confirm.empty());
     CHECK(held.redeem_note == hold_text(120'000));
-    CHECK(view::detail_view(&db, kEqLoot, view::Owned{true, 2, 0}, {}, std::nullopt).can_redeem);
+    CHECK(held.held); // the window asks again while it is set, so the note and Redeem follow the hold's end
+    const view::DetailView unheld = view::detail_view(&db, kEqLoot, view::Owned{true, 2, 0}, {}, std::nullopt);
+    CHECK(unheld.can_redeem);
+    CHECK_FALSE(unheld.held);
+    // Only a card Redeem would otherwise be offered for is marked: no re-asking for a card that is refused anyway.
+    CHECK_FALSE(view::detail_view(&db, kEq2Loot, view::Owned{true, 2, 0}, {}, 120'000).held);
+    CHECK_FALSE(view::detail_view(&db, kPlainCard, view::Owned{true, 2, 0}, {}, 120'000).held);
     // A card that is refused anyway keeps its own reason.
     CHECK(view::detail_view(&db, kEq2Loot, view::Owned{true, 2, 0}, {}, 120'000).redeem_note.find("not EverQuest") !=
           std::string::npos);

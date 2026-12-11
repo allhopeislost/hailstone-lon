@@ -363,6 +363,9 @@ struct DetailView {
     bool redeem_tradable = false;
     std::vector<std::string> redeem_confirm;
     std::string redeem_note;
+    // Redeem is held back only by the hold after an unknown outcome (redeem_note says how long): the window asks for
+    // the detail again while this is set, so the note and the button follow the hold's end.
+    bool held = false;
     bool operator==(const DetailView&) const = default;
 };
 // `hold_left`: the card is held after a redeem with an unknown outcome (lon_session.h kRedeemHoldMs), for this much

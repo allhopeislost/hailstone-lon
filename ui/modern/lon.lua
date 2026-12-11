@@ -337,7 +337,7 @@ end
 -- What is drawn, made once per answer.
 local function takeDetail(r)
   local d = { id = r.id, total = math.type(r.total) == "integer" and r.total or 0, art = r.art or "",
-    pending = r.pending == true, name = r.name or "", typeLine = r.type_line or "" }
+    pending = r.pending == true, held = r.held == true, name = r.name or "", typeLine = r.type_line or "" }
   d.where = (detail.index + 1) .. " of " .. d.total
   local sub = {}
   addPart(sub, r.slot)
@@ -409,7 +409,7 @@ local function drawDetail(v, x, w, s)
   local now = ui.Clock()
   local listRev = detail.list == "collection" and v.collection_revision or v.tab_serial
   if detail.asked ~= detail.index or detail.listRev ~= listRev
-      or ((not detail.data or detail.data.pending) and now >= detail.nextAsk) then
+      or ((not detail.data or detail.data.pending or detail.data.held) and now >= detail.nextAsk) then
     askDetail(listRev, now)
     if not detail then return end
   end
@@ -419,7 +419,8 @@ local function drawDetail(v, x, w, s)
     ui.RedrawIn(math.max(0, detail.nextAsk - now)) -- (no answer yet: asked again after POLL)
     return
   end
-  if d.pending then ui.RedrawIn(math.max(0, detail.nextAsk - now)) end
+  -- a picture being written, or a hold that will end: asked again after POLL
+  if d.pending or d.held then ui.RedrawIn(math.max(0, detail.nextAsk - now)) end
 
   -- the bar: previous, next, where in the list, close
   local wx = ui.GetWindowPos()

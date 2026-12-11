@@ -821,6 +821,7 @@ DetailView detail_view(const cards::CardDb* db, std::int32_t archetype, const Ow
             v.redeem_note = "You have no copy of this card to redeem.";
         } else if (hold_left) {
             v.redeem_note = redeem::hold_text(*hold_left);
+            v.held = true;
         } else {
             v.can_redeem = true;
             v.redeem_tradable = *copy;
